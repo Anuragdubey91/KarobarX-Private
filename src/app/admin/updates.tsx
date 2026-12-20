@@ -1,4 +1,4 @@
-import { DownloadCloud, Plus, RotateCcw } from 'lucide-react-native';
+import { DownloadCloud, Plus, RefreshCw, RotateCcw } from 'lucide-react-native';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Switch, Text, View } from 'react-native';
 import { AdminShell } from '@/components/admin/AdminShell';
@@ -30,6 +30,7 @@ export default function AdminAppUpdatesScreen() {
 
   const [releases, setReleases] = useState<AppReleaseRecord[]>([]);
   const [activeRelease, setActiveRelease] = useState<AppReleaseRecord | null>(null);
+  const [loading, setLoading] = useState(false);
   const [showPublishModal, setShowPublishModal] = useState(false);
 
   const [version, setVersion] = useState('1.1.0');
@@ -53,19 +54,31 @@ export default function AdminAppUpdatesScreen() {
   const [actionReason, setActionReason] = useState('');
 
   const loadData = useCallback(async () => {
-    const [all, current] = await Promise.all([listAppReleases(), getCurrentActiveAppRelease()]);
-    setReleases(all);
-    setActiveRelease(current);
-  }, []);
+    setLoading(true);
+    try {
+      const [all, current] = await Promise.all([listAppReleases(), getCurrentActiveAppRelease()]);
+      setReleases(all);
+      setActiveRelease(current);
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Unable to load releases');
+    } finally {
+      setLoading(false);
+    }
+  }, [showToast]);
 
   useEffect(() => {
     if (session?.role !== 'super_admin') return;
     let active = true;
-    Promise.all([listAppReleases(), getCurrentActiveAppRelease()]).then(([all, current]) => {
-      if (!active) return;
-      setReleases(all);
-      setActiveRelease(current);
-    });
+    Promise.all([listAppReleases(), getCurrentActiveAppRelease()])
+      .then(([all, current]) => {
+        if (!active) return;
+        setReleases(all);
+        setActiveRelease(current);
+        setLoading(false);
+      })
+      .catch(() => {
+        if (active) setLoading(false);
+      });
     return () => {
       active = false;
     };
@@ -143,15 +156,25 @@ export default function AdminAppUpdatesScreen() {
       title="App Update Management"
       subtitle="Centralized Android APK & compatible EAS OTA manifest control (no Play Store publishing)"
       headerAction={
-        <Button
-          title="Publish Update"
-          size="sm"
-          icon={<Plus size={14} color="#FFFFFF" />}
-          onPress={() => {
-            setShowPreview(false);
-            setShowPublishModal(true);
-          }}
-        />
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <Button
+            title="Refresh"
+            size="sm"
+            variant="outline"
+            icon={<RefreshCw size={14} color={colors.textPrimary} />}
+            onPress={loadData}
+            loading={loading}
+          />
+          <Button
+            title="Publish Update"
+            size="sm"
+            icon={<Plus size={14} color="#FFFFFF" />}
+            onPress={() => {
+              setShowPreview(false);
+              setShowPublishModal(true);
+            }}
+          />
+        </View>
       }
     >
       <View style={{ gap: Spacing.md }}>

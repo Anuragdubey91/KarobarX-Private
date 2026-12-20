@@ -23,6 +23,7 @@ import {
   submitShopRegistration,
   syncPendingPaymentOrders,
 } from '@/database/repositories/adminRepo';
+import { pullShopkeeperCloudEntitlement } from '@/services/adminCloudService';
 import { formatMoney } from '@/features/finance/money';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import {
@@ -33,7 +34,7 @@ import {
   getInstalledAppMetadata,
   type UpdateEvaluationResult,
 } from '@/services/appUpdateService';
-import { evaluateShopEntitlement } from '@/services/licensingService';
+import { evaluateShopEntitlement, normalizeTrialPhone } from '@/services/licensingService';
 import { buildUpiQrMatrix } from '@/services/upiService';
 import { useAuthStore } from '@/stores/authStore';
 import { useToastStore } from '@/stores/toastStore';
@@ -85,12 +86,15 @@ export default function ShopSubscriptionAndUpdatesScreen() {
     }
 
     if (!business) return { shop: null, latestLicense: null };
+    if (!normalizeTrialPhone(business.phone)) {
+      return { shop: null, latestLicense: null };
+    }
     const created = await submitShopRegistration({
       businessId: business.id,
       ownerUserId: user?.id ?? business.owner_id,
       shopName: business.name,
       ownerName: business.owner_name,
-      phone: business.phone || '0000000000',
+      phone: business.phone.trim(),
       email: business.email || user?.email || null,
       category: business.category,
       address: business.address,
@@ -111,10 +115,17 @@ export default function ShopSubscriptionAndUpdatesScreen() {
     setLatestLic(resolved.latestLicense);
 
     if (resolved.shop) {
-      const [detail, tList] = await Promise.all([
+      await pullShopkeeperCloudEntitlement(resolved.shop.id).catch(() => undefined);
+      const [detail, tList, refreshedShopList] = await Promise.all([
         getShopFullDetail(resolved.shop.id),
         listSupportTickets(resolved.shop.id),
+        listShopsWithLicenseStatus(),
       ]);
+      const refreshedMatch = refreshedShopList.find((s) => s.shop.id === resolved.shop?.id);
+      if (refreshedMatch) {
+        setShop(refreshedMatch.shop);
+        setLatestLic(refreshedMatch.latestLicense);
+      }
       const nextOrders = detail?.orders ?? [];
       setOrders(nextOrders);
       setTickets(tList);

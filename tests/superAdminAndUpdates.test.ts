@@ -1,3 +1,10 @@
+jest.mock('@/services/supabase', () => ({
+  SUPABASE_URL: '',
+  SUPABASE_ANON_KEY: '',
+  isSupabaseConfigured: false,
+  getSupabase: () => null,
+}));
+
 import { createInMemoryTestDb } from './helpers/sqliteTestDb';
 import { __setTestDatabase, getDatabase } from '@/database/sqlite';
 import {

@@ -1,6 +1,7 @@
-import { AlertTriangle, BadgeIndianRupee, CheckCircle2, ShieldAlert } from 'lucide-react-native';
+import { AlertTriangle, BadgeIndianRupee, CheckCircle2, RefreshCw, ShieldAlert } from 'lucide-react-native';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { AdminCloudStatusBar, AdminPaginationBar } from '@/components/admin/AdminListControls';
 import { AdminShell } from '@/components/admin/AdminShell';
 import { Badge, Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
@@ -8,11 +9,12 @@ import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Input } from '@/components/ui/Input';
 import { KeyboardSafeModal } from '@/components/ui/KeyboardSafeModal';
+import { SearchBar } from '@/components/ui/SearchBar';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
   approveAndActivatePaymentOrder,
   findDuplicateUtrOrders,
-  listPaymentOrders,
+  listPaymentOrdersPage,
   rejectPaymentOrder,
   requestPaymentOrderInfo,
 } from '@/database/repositories/adminRepo';
@@ -37,6 +39,14 @@ export default function AdminPaymentsScreen() {
   const showToast = useToastStore((s) => s.show);
 
   const [filter, setFilter] = useState<PaymentOrderStatus | 'all'>('under_review');
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(0);
+  const [totalCount, setTotalCount] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [dataSource, setDataSource] = useState<'supabase' | 'sqlite_cache'>('sqlite_cache');
+  const [cloudWarning, setCloudWarning] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
   const [orders, setOrders] = useState<PaymentOrderRecord[]>([]);
   const [selectedOrder, setSelectedOrder] = useState<PaymentOrderRecord | null>(null);
   const [duplicateMatches, setDuplicateMatches] = useState<PaymentOrderRecord[]>([]);
@@ -46,26 +56,67 @@ export default function AdminPaymentsScreen() {
   const [noteModal, setNoteModal] = useState<{ kind: 'reject' | 'info' } | null>(null);
   const [noteText, setNoteText] = useState('');
 
+  const PAGE_SIZE = 20;
+
   const loadOrders = useCallback(async () => {
-    const rows = await listPaymentOrders(filter);
-    setOrders(rows);
-  }, [filter]);
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const res = await listPaymentOrdersPage({
+        page,
+        pageSize: PAGE_SIZE,
+        statusFilter: filter,
+        search,
+      });
+      setOrders(res.items);
+      setTotalCount(res.totalCount);
+      setHasMore(res.hasMore);
+      setDataSource(res.source);
+      setCloudWarning(res.warning ?? null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to load payment orders');
+    } finally {
+      setLoading(false);
+    }
+  }, [filter, page, search]);
 
   useEffect(() => {
     if (session?.role !== 'super_admin') return;
     let active = true;
-    listPaymentOrders(filter).then((rows) => {
-      if (active) setOrders(rows);
-    });
+    listPaymentOrdersPage({
+      page,
+      pageSize: PAGE_SIZE,
+      statusFilter: filter,
+      search,
+    })
+      .then((res) => {
+        if (!active) return;
+        setLoadError(null);
+        setOrders(res.items);
+        setTotalCount(res.totalCount);
+        setHasMore(res.hasMore);
+        setDataSource(res.source);
+        setCloudWarning(res.warning ?? null);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(err instanceof Error ? err.message : 'Unable to load payment orders');
+        setLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [filter, session?.role]);
+  }, [filter, page, search, session?.role]);
 
   const openOrderVerification = async (order: PaymentOrderRecord) => {
     setSelectedOrder(order);
-    const matches = await findDuplicateUtrOrders(order.utr_number, order.id);
-    setDuplicateMatches(matches);
+    try {
+      const matches = await findDuplicateUtrOrders(order.utr_number, order.id);
+      setDuplicateMatches(matches);
+    } catch {
+      setDuplicateMatches([]);
+    }
   };
 
   const handleApproveAndActivate = async () => {
@@ -122,15 +173,39 @@ export default function AdminPaymentsScreen() {
     <AdminShell
       title="Manual UPI Payment Verification"
       subtitle="Verify bank/UPI credit against Order ID & unique UTR before activating any KarobarX license"
+      headerAction={
+        <Button
+          title="Refresh"
+          variant="outline"
+          size="sm"
+          icon={<RefreshCw size={14} color={colors.textPrimary} />}
+          onPress={loadOrders}
+          loading={loading}
+        />
+      }
     >
       <View style={{ gap: Spacing.md }}>
+        <AdminCloudStatusBar source={dataSource} warning={cloudWarning} error={loadError} />
+
+        <SearchBar
+          value={search}
+          onChangeText={(txt) => {
+            setPage(0);
+            setSearch(txt);
+          }}
+          placeholder="Search Order ID, UTR, Shop Name, or Phone..."
+        />
+
         <View style={styles.chipRow}>
           {ORDER_FILTERS.map((f) => {
             const active = filter === f.id;
             return (
               <Pressable
                 key={f.id}
-                onPress={() => setFilter(f.id)}
+                onPress={() => {
+                  setPage(0);
+                  setFilter(f.id);
+                }}
                 style={[
                   styles.filterChip,
                   {
@@ -206,6 +281,15 @@ export default function AdminPaymentsScreen() {
             );
           })
         )}
+
+        <AdminPaginationBar
+          page={page}
+          pageSize={PAGE_SIZE}
+          totalCount={totalCount}
+          hasMore={hasMore}
+          loading={loading}
+          onPageChange={setPage}
+        />
       </View>
 
       {/* Verify Payment Detail Modal */}

@@ -1,16 +1,18 @@
-import { ShieldCheck } from 'lucide-react-native';
+import { RefreshCw, ShieldCheck } from 'lucide-react-native';
 import React, { useCallback, useEffect, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
+import { AdminCloudStatusBar, AdminPaginationBar } from '@/components/admin/AdminListControls';
 import { AdminShell } from '@/components/admin/AdminShell';
 import { Badge, Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Input } from '@/components/ui/Input';
 import { KeyboardSafeModal } from '@/components/ui/KeyboardSafeModal';
+import { SearchBar } from '@/components/ui/SearchBar';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
   getRenewalDashboardSummary,
-  listLicensesWithShop,
+  listLicensesWithShopPage,
   listPricingPlans,
   manuallyExtendLicense,
   setLicenseSuspension,
@@ -29,8 +31,18 @@ export default function AdminLicensesScreen() {
   const showToast = useToastStore((s) => s.show);
 
   const [plans, setPlans] = useState<PricingPlanRecord[]>([]);
-  const [licenses, setLicenses] = useState<Awaited<ReturnType<typeof listLicensesWithShop>>>([]);
+  const [licenses, setLicenses] = useState<Awaited<ReturnType<typeof listLicensesWithShopPage>>['items']>([]);
   const [renewalSummary, setRenewalSummary] = useState<RenewalDashboardSummary | null>(null);
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(0);
+  const [totalCount, setTotalCount] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [dataSource, setDataSource] = useState<'supabase' | 'sqlite_cache'>('sqlite_cache');
+  const [cloudWarning, setCloudWarning] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const PAGE_SIZE = 20;
 
   const [editingPlan, setEditingPlan] = useState<PricingPlanRecord | null>(null);
   const [newPriceText, setNewPriceText] = useState('');
@@ -48,33 +60,57 @@ export default function AdminLicensesScreen() {
   const [busyAction, setBusyAction] = useState(false);
 
   const loadAll = useCallback(async () => {
-    const [p, l, r] = await Promise.all([
-      listPricingPlans(),
-      listLicensesWithShop(),
-      getRenewalDashboardSummary(),
-    ]);
-    setPlans(p);
-    setLicenses(l);
-    setRenewalSummary(r);
-  }, []);
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const [p, l, r] = await Promise.all([
+        listPricingPlans(),
+        listLicensesWithShopPage({ page, pageSize: PAGE_SIZE, search }),
+        getRenewalDashboardSummary(),
+      ]);
+      setPlans(p);
+      setLicenses(l.items);
+      setTotalCount(l.totalCount);
+      setHasMore(l.hasMore);
+      setDataSource(l.source);
+      setCloudWarning(l.warning ?? null);
+      setRenewalSummary(r);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to load licenses');
+    } finally {
+      setLoading(false);
+    }
+  }, [page, search]);
 
   useEffect(() => {
     if (session?.role !== 'super_admin') return;
     let active = true;
     Promise.all([
       listPricingPlans(),
-      listLicensesWithShop(),
+      listLicensesWithShopPage({ page, pageSize: PAGE_SIZE, search }),
       getRenewalDashboardSummary(),
-    ]).then(([p, l, r]) => {
-      if (!active) return;
-      setPlans(p);
-      setLicenses(l);
-      setRenewalSummary(r);
-    });
+    ])
+      .then(([p, l, r]) => {
+        if (!active) return;
+        setLoadError(null);
+        setPlans(p);
+        setLicenses(l.items);
+        setTotalCount(l.totalCount);
+        setHasMore(l.hasMore);
+        setDataSource(l.source);
+        setCloudWarning(l.warning ?? null);
+        setRenewalSummary(r);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(err instanceof Error ? err.message : 'Unable to load licenses');
+        setLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [session?.role]);
+  }, [page, search, session?.role]);
 
   const handleSavePlanPrice = async () => {
     if (!editingPlan || !session) return;
@@ -155,8 +191,20 @@ export default function AdminLicensesScreen() {
     <AdminShell
       title="Pricing, Licenses & Renewals"
       subtitle="Official Private Version plans (no lifetime/Play Store billing), license validity & stacked renewals"
+      headerAction={
+        <Button
+          title="Refresh"
+          variant="outline"
+          size="sm"
+          icon={<RefreshCw size={14} color={colors.textPrimary} />}
+          onPress={loadAll}
+          loading={loading}
+        />
+      }
     >
       <View style={{ gap: Spacing.md }}>
+        <AdminCloudStatusBar source={dataSource} warning={cloudWarning} error={loadError} />
+
         {/* Official Private Version Plans */}
         <Card>
           <Text style={[Typography.h3, { color: colors.textPrimary, marginBottom: 4 }]}>
@@ -207,8 +255,18 @@ export default function AdminLicensesScreen() {
         {/* Active & Historical Licenses */}
         <Card>
           <Text style={[Typography.h3, { color: colors.textPrimary, marginBottom: 10 }]}>
-            Shop Licenses ({licenses.length})
+            Shop Licenses ({totalCount})
           </Text>
+          <View style={{ marginBottom: 10 }}>
+            <SearchBar
+              value={search}
+              onChangeText={(txt) => {
+                setPage(0);
+                setSearch(txt);
+              }}
+              placeholder="Search license code, plan, or UTR..."
+            />
+          </View>
           {licenses.length === 0 ? (
             <EmptyState
               icon={<ShieldCheck size={24} color={colors.textMuted} />}
@@ -266,6 +324,15 @@ export default function AdminLicensesScreen() {
           )}
         </Card>
 
+        <AdminPaginationBar
+          page={page}
+          pageSize={PAGE_SIZE}
+          totalCount={totalCount}
+          hasMore={hasMore}
+          loading={loading}
+          onPageChange={setPage}
+        />
+
         {/* Renewal History */}
         <Card>
           <Text style={[Typography.h3, { color: colors.textPrimary, marginBottom: 8 }]}>
@@ -288,6 +355,15 @@ export default function AdminLicensesScreen() {
             ))
           )}
         </Card>
+
+        <AdminPaginationBar
+          page={page}
+          pageSize={PAGE_SIZE}
+          totalCount={totalCount}
+          hasMore={hasMore}
+          loading={loading}
+          onPageChange={setPage}
+        />
       </View>
 
       {/* Edit Price Modal */}

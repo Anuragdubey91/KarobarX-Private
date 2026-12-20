@@ -12,6 +12,7 @@ import {
 } from 'lucide-react-native';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { AdminCloudStatusBar } from '@/components/admin/AdminListControls';
 import { AdminShell } from '@/components/admin/AdminShell';
 import { Badge, Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
@@ -19,8 +20,7 @@ import { EmptyState } from '@/components/ui/EmptyState';
 import { Input } from '@/components/ui/Input';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
-  getAdminDashboardMetrics,
-  getCurrentActiveAppRelease,
+  getAdminDashboardData,
   listRegistrationsBySalesman,
   type AdminDashboardMetrics,
   type AdminDatePreset,
@@ -48,6 +48,9 @@ export default function AdminDashboardScreen() {
   const [metrics, setMetrics] = useState<AdminDashboardMetrics | null>(null);
   const [activeRelease, setActiveRelease] = useState<AppReleaseRecord | null>(null);
   const [salesmanRegs, setSalesmanRegs] = useState<ShopRegistrationRecord[]>([]);
+  const [dataSource, setDataSource] = useState<'supabase' | 'sqlite_cache'>('sqlite_cache');
+  const [cloudWarning, setCloudWarning] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   const fetchDashboardSnapshot = useCallback(async () => {
@@ -65,15 +68,19 @@ export default function AdminDashboardScreen() {
         ? `${customTo.trim()}T23:59:59.999Z`
         : undefined;
 
-    const [m, rel] = await Promise.all([
-      getAdminDashboardMetrics({ preset, fromIso, toIso }),
-      getCurrentActiveAppRelease(),
-    ]);
-    return { kind: 'admin' as const, metrics: m, release: rel };
+    const dash = await getAdminDashboardData({ preset, fromIso, toIso });
+    return {
+      kind: 'admin' as const,
+      metrics: dash.metrics,
+      release: dash.activeRelease,
+      source: dash.source,
+      warning: dash.warning ?? null,
+    };
   }, [customFrom, customTo, preset, session]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await fetchDashboardSnapshot();
       if (!res) return;
@@ -82,7 +89,11 @@ export default function AdminDashboardScreen() {
       } else {
         setMetrics(res.metrics);
         setActiveRelease(res.release);
+        setDataSource(res.source);
+        setCloudWarning(res.warning);
       }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to load cloud dashboard');
     } finally {
       setLoading(false);
     }
@@ -91,16 +102,25 @@ export default function AdminDashboardScreen() {
   useEffect(() => {
     if (!session) return;
     let active = true;
-    fetchDashboardSnapshot().then((res) => {
-      if (!active || !res) return;
-      if (res.kind === 'salesman') {
-        setSalesmanRegs(res.rows);
-      } else {
-        setMetrics(res.metrics);
-        setActiveRelease(res.release);
-      }
-      setLoading(false);
-    });
+    fetchDashboardSnapshot()
+      .then((res) => {
+        if (!active || !res) return;
+        setLoadError(null);
+        if (res.kind === 'salesman') {
+          setSalesmanRegs(res.rows);
+        } else {
+          setMetrics(res.metrics);
+          setActiveRelease(res.release);
+          setDataSource(res.source);
+          setCloudWarning(res.warning);
+        }
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(err instanceof Error ? err.message : 'Unable to load cloud dashboard');
+        setLoading(false);
+      });
     return () => {
       active = false;
     };
@@ -179,6 +199,8 @@ export default function AdminDashboardScreen() {
         </View>
       ) : (
         <View style={{ gap: Spacing.md }}>
+          <AdminCloudStatusBar source={dataSource} warning={cloudWarning} error={loadError} />
+
           {/* Date Filter Bar */}
           <Card>
             <Text style={[Typography.micro, { color: colors.textMuted, marginBottom: 8 }]}>

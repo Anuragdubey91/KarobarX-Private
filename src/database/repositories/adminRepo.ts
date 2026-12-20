@@ -11,12 +11,49 @@ import {
   formatOrderId,
   FREE_TRIAL_DAYS,
   isValidUtrFormat,
+  normalizeTrialEmail,
+  normalizeTrialPhone,
   normalizeUtr,
   type AdminPermissionAction,
 } from '@/services/licensingService';
 import { isValidApkDownloadUrl, isValidSha256Hex } from '@/services/appUpdateService';
 import { consumeRateLimitAttempt, recordSecurityEvent } from '@/services/rateLimitService';
+import {
+  approveCloudPaymentOrderAndActivate,
+  approveCloudRegistration,
+  createCloudSalesman,
+  fetchCloudAppReleases,
+  fetchCloudAuditLogsPage,
+  fetchCloudDashboardData,
+  fetchCloudDuplicateUtrOrders,
+  fetchCloudLicensesPage,
+  fetchCloudPaymentOrdersPage,
+  fetchCloudPricingPlans,
+  fetchCloudRegistrationsPage,
+  fetchCloudRenewalDashboardSummary,
+  fetchCloudSalesmen,
+  fetchCloudShopFullDetail,
+  fetchCloudShopsPage,
+  fetchCloudSupportTicketsPage,
+  isCloudNetworkError,
+  manuallyExtendCloudLicense,
+  publishCloudAppRelease,
+  rejectCloudPaymentOrder,
+  rejectCloudRegistration,
+  replyCloudSupportTicket,
+  requestCloudPaymentOrderInfo,
+  requestCloudRegistrationInfo,
+  rollbackCloudToAppRelease,
+  setCloudLicenseSuspension,
+  setCloudShopAccountStatus,
+  submitCloudShopRegistration,
+  updateCloudPermittedShopInfo,
+  updateCloudPricingPlanPrice,
+  updateCloudReleaseStatus,
+  type PagedAdminResult,
+} from '@/services/adminCloudService';
 import { getSupabase, isSupabaseConfigured } from '@/services/supabase';
+import { useAdminStore } from '@/stores/adminStore';
 import type {
   AdminActivityLogRecord,
   AppReleaseChannel,
@@ -71,6 +108,19 @@ export interface AdminActor {
   id: string;
   label: string;
   role: PlatformRole;
+}
+
+export type { PagedAdminResult };
+
+async function shouldUseCloudAdmin(): Promise<boolean> {
+  // Fail closed when Supabase is configured: NEVER execute privileged Admin operations in local sandbox/SQLite
+  return isSupabaseConfigured;
+}
+
+function canServeOfflineAdminCache(): boolean {
+  if (!isSupabaseConfigured) return true;
+  const store = useAdminStore.getState();
+  return Boolean(store.session && !store.session.isSandboxMode && !store.isSessionExpired());
 }
 
 function assertAdminAction(actor: AdminActor, action: AdminPermissionAction): void {
@@ -156,15 +206,79 @@ export async function appendAuditLog(params: {
     row.reason,
     row.created_at,
   );
+
+  // Best-effort cloud audit entry when an authenticated Super Admin session is active
+  if (await shouldUseCloudAdmin()) {
+    const supabase = getSupabase();
+    const adminSession = useAdminStore.getState().session;
+    if (supabase && adminSession?.role === 'super_admin' && !adminSession.isSandboxMode) {
+      try {
+        await supabase.from('admin_activity_logs').insert({
+          id: row.id,
+          action: row.action,
+          admin_id: adminSession.userId,
+          admin_label: adminSession.fullName,
+          target_type: row.target_type,
+          target_id: row.target_id,
+          previous_value: row.previous_value,
+          new_value: row.new_value,
+          reason: row.reason,
+        });
+      } catch {
+        // Non-blocking audit log telemetry
+      }
+    }
+  }
+
   return row;
 }
 
-export async function listAuditLogs(limit = 150): Promise<AdminActivityLogRecord[]> {
+export async function listAuditLogsPage(params: {
+  page?: number;
+  pageSize?: number;
+  search?: string;
+} = {}): Promise<PagedAdminResult<AdminActivityLogRecord>> {
+  const page = Math.max(0, params.page ?? 0);
+  const pageSize = Math.min(150, Math.max(1, params.pageSize ?? 50));
+
+  if (await shouldUseCloudAdmin()) {
+    try {
+      return await fetchCloudAuditLogsPage({ page, pageSize, search: params.search });
+    } catch (err) {
+      if (!isCloudNetworkError(err) || !canServeOfflineAdminCache()) throw err;
+    }
+  }
+
   const db = await getDatabase();
-  return db.getAllAsync<AdminActivityLogRecord>(
-    'SELECT * FROM admin_activity_logs ORDER BY created_at DESC LIMIT ?',
-    limit,
+  const q = (params.search ?? '').trim().toLowerCase();
+  const all = await db.getAllAsync<AdminActivityLogRecord>(
+    'SELECT * FROM admin_activity_logs ORDER BY created_at DESC LIMIT 500',
   );
+  const filtered = q
+    ? all.filter(
+        (l) =>
+          l.action.toLowerCase().includes(q) ||
+          l.target_id.toLowerCase().includes(q) ||
+          l.admin_label.toLowerCase().includes(q),
+      )
+    : all;
+  const items = filtered.slice(page * pageSize, page * pageSize + pageSize);
+  return {
+    items,
+    totalCount: filtered.length,
+    page,
+    pageSize,
+    hasMore: (page + 1) * pageSize < filtered.length,
+    source: 'sqlite_cache',
+    warning: (await shouldUseCloudAdmin())
+      ? 'Offline — showing cached local audit logs.'
+      : undefined,
+  };
+}
+
+export async function listAuditLogs(limit = 150): Promise<AdminActivityLogRecord[]> {
+  const res = await listAuditLogsPage({ page: 0, pageSize: limit });
+  return res.items;
 }
 
 // ============================================================================
@@ -172,6 +286,14 @@ export async function listAuditLogs(limit = 150): Promise<AdminActivityLogRecord
 // ============================================================================
 
 export async function listPricingPlans(): Promise<PricingPlanRecord[]> {
+  const adminSession = useAdminStore.getState().session;
+  if (isSupabaseConfigured && adminSession?.role === 'super_admin' && !adminSession.isSandboxMode) {
+    try {
+      return await fetchCloudPricingPlans();
+    } catch (err) {
+      if (!isCloudNetworkError(err) || !canServeOfflineAdminCache()) throw err;
+    }
+  }
   const db = await getDatabase();
   const rows = await db.getAllAsync<Omit<PricingPlanRecord, 'is_active'> & { is_active: number }>(
     'SELECT * FROM pricing_plans ORDER BY sort_order ASC',
@@ -188,6 +310,14 @@ export async function updatePricingPlanPrice(params: {
   assertAdminAction(params.actor, 'change_pricing');
   if (!Number.isFinite(params.newPriceInr) || params.newPriceInr <= 0) {
     throw new Error('Plan price must be greater than zero.');
+  }
+
+  if (await shouldUseCloudAdmin()) {
+    return updateCloudPricingPlanPrice({
+      planId: params.planId,
+      newPriceInr: params.newPriceInr,
+      reason: params.reason,
+    });
   }
 
   const ts = nowIso();
@@ -251,6 +381,16 @@ export async function submitShopRegistration(input: {
   registeredByName?: string | null;
   registeredByRole?: 'self' | 'salesman' | 'super_admin';
 }): Promise<{ shop: ShopRecord; registration: ShopRegistrationRecord }> {
+  if (!normalizeTrialPhone(input.phone)) {
+    throw new Error('A valid non-placeholder mobile number (at least 8 digits) is required.');
+  }
+  if (
+    isSupabaseConfigured &&
+    (input.registeredByRole === 'salesman' || input.registeredByRole === 'super_admin')
+  ) {
+    return submitCloudShopRegistration(input);
+  }
+
   const ts = nowIso();
   const yr = new Date(ts).getUTCFullYear();
 
@@ -412,20 +552,87 @@ export async function submitShopRegistration(input: {
   });
 }
 
-export async function listRegistrations(statusFilter?: ShopRegistrationStatus | 'all'): Promise<ShopRegistrationRecord[]> {
-  const db = await getDatabase();
-  if (statusFilter && statusFilter !== 'all') {
-    return db.getAllAsync<ShopRegistrationRecord>(
-      'SELECT * FROM shop_registrations WHERE status = ? ORDER BY created_at DESC',
-      statusFilter,
-    );
+export async function listRegistrationsPage(params: {
+  page?: number;
+  pageSize?: number;
+  statusFilter?: ShopRegistrationStatus | 'all';
+  search?: string;
+  salesmanOnly?: boolean;
+} = {}): Promise<PagedAdminResult<ShopRegistrationRecord>> {
+  const page = Math.max(0, params.page ?? 0);
+  const pageSize = Math.min(100, Math.max(1, params.pageSize ?? 25));
+
+  if (await shouldUseCloudAdmin()) {
+    try {
+      return await fetchCloudRegistrationsPage({
+        page,
+        pageSize,
+        statusFilter: params.statusFilter,
+        search: params.search,
+        salesmanOnly: params.salesmanOnly,
+      });
+    } catch (err) {
+      if (!isCloudNetworkError(err) || !canServeOfflineAdminCache()) throw err;
+    }
   }
-  return db.getAllAsync<ShopRegistrationRecord>(
-    'SELECT * FROM shop_registrations ORDER BY created_at DESC',
-  );
+
+  const db = await getDatabase();
+  const rows =
+    params.statusFilter && params.statusFilter !== 'all'
+      ? await db.getAllAsync<ShopRegistrationRecord>(
+          'SELECT * FROM shop_registrations WHERE status = ? ORDER BY created_at DESC',
+          params.statusFilter,
+        )
+      : await db.getAllAsync<ShopRegistrationRecord>(
+          'SELECT * FROM shop_registrations ORDER BY created_at DESC',
+        );
+
+  const q = (params.search ?? '').trim().toLowerCase();
+  const filtered = rows.filter((r) => {
+    if (params.salesmanOnly && r.registered_by_role !== 'salesman') return false;
+    if (!q) return true;
+    return (
+      r.shop_name.toLowerCase().includes(q) ||
+      r.registration_code.toLowerCase().includes(q) ||
+      r.owner_name.toLowerCase().includes(q) ||
+      r.phone.toLowerCase().includes(q) ||
+      (r.gstin ?? '').toLowerCase().includes(q)
+    );
+  });
+
+  const items = filtered.slice(page * pageSize, page * pageSize + pageSize);
+  return {
+    items,
+    totalCount: filtered.length,
+    page,
+    pageSize,
+    hasMore: (page + 1) * pageSize < filtered.length,
+    source: 'sqlite_cache',
+    warning: (await shouldUseCloudAdmin())
+      ? 'Offline — showing cached registration records.'
+      : undefined,
+  };
+}
+
+export async function listRegistrations(statusFilter?: ShopRegistrationStatus | 'all'): Promise<ShopRegistrationRecord[]> {
+  const res = await listRegistrationsPage({ page: 0, pageSize: 100, statusFilter });
+  return res.items;
 }
 
 export async function listRegistrationsBySalesman(salesmanUserId: string): Promise<ShopRegistrationRecord[]> {
+  if (await shouldUseCloudAdmin()) {
+    try {
+      const res = await fetchCloudRegistrationsPage({
+        page: 0,
+        pageSize: 100,
+        statusFilter: 'all',
+        salesmanOnly: true,
+      });
+      return res.items;
+    } catch (err) {
+      if (!isCloudNetworkError(err) || !canServeOfflineAdminCache()) throw err;
+    }
+  }
   const db = await getDatabase();
   return db.getAllAsync<ShopRegistrationRecord>(
     "SELECT * FROM shop_registrations WHERE registered_by_role = 'salesman' AND registered_by_id = ? ORDER BY created_at DESC",
@@ -439,6 +646,14 @@ export async function approveRegistration(params: {
   grantSevenDayTrial?: boolean;
 }): Promise<{ registration: ShopRegistrationRecord; trialActivated: boolean; trialNote: string }> {
   assertAdminAction(params.actor, 'approve_registration');
+
+  if (await shouldUseCloudAdmin()) {
+    return approveCloudRegistration({
+      registrationId: params.registrationId,
+      grantSevenDayTrial: params.grantSevenDayTrial,
+    });
+  }
+
   const ts = nowIso();
 
   return withDbTransaction(async (txn) => {
@@ -454,26 +669,34 @@ export async function approveRegistration(params: {
     const shop = await txn.getFirstAsync<ShopRecord>('SELECT * FROM shops WHERE id = ?', reg.shop_id);
     if (!shop) throw new Error('Linked shop record not found.');
 
-    // Anti-trial-reset check across prior shops/devices/GSTIN/phone
+    // Anti-trial-reset check across prior shops/devices/GSTIN/phone/email
+    const normPhone = normalizeTrialPhone(shop.phone);
+    const normEmail = normalizeTrialEmail(shop.email);
     const priorTrial = await txn.getFirstAsync<{ id: string }>(
       `SELECT id FROM shops
        WHERE id <> ?
          AND trial_started_at IS NOT NULL
          AND (
            (phone = ? AND ? <> '')
+           OR (? IS NOT NULL AND (phone LIKE '%' || ?))
            OR (gstin = ? AND ? IS NOT NULL AND ? <> '')
            OR (device_fingerprint = ? AND ? IS NOT NULL AND ? <> '')
+           OR (? IS NOT NULL AND LOWER(TRIM(COALESCE(email, ''))) = ?)
          )
        LIMIT 1`,
       shop.id,
       shop.phone,
       shop.phone,
+      normPhone,
+      normPhone ?? '',
       shop.gstin ?? '',
       shop.gstin ?? null,
       shop.gstin ?? '',
       shop.device_fingerprint ?? '',
       shop.device_fingerprint ?? null,
       shop.device_fingerprint ?? '',
+      normEmail,
+      normEmail ?? '',
     );
 
     const shouldGrantTrial = params.grantSevenDayTrial !== false && !priorTrial && !shop.trial_started_at;
@@ -558,6 +781,15 @@ export async function rejectRegistration(params: {
 }): Promise<void> {
   assertAdminAction(params.actor, 'approve_registration');
   if (!params.reason.trim()) throw new Error('Rejection reason is required.');
+
+  if (await shouldUseCloudAdmin()) {
+    await rejectCloudRegistration({
+      registrationId: params.registrationId,
+      reason: params.reason,
+    });
+    return;
+  }
+
   const ts = nowIso();
 
   await withDbTransaction(async (txn) => {
@@ -600,6 +832,15 @@ export async function requestRegistrationInfo(params: {
 }): Promise<void> {
   assertAdminAction(params.actor, 'approve_registration');
   if (!params.message.trim()) throw new Error('Please enter what additional details are needed.');
+
+  if (await shouldUseCloudAdmin()) {
+    await requestCloudRegistrationInfo({
+      registrationId: params.registrationId,
+      message: params.message,
+    });
+    return;
+  }
+
   const ts = nowIso();
 
   await withDbTransaction(async (txn) => {
@@ -644,7 +885,116 @@ export interface ShopWithLicenseSummary {
   registrationStatus: ShopRegistrationStatus | null;
 }
 
+export async function listShopsWithLicenseStatusPage(params: {
+  page?: number;
+  pageSize?: number;
+  search?: string;
+  statusFilter?: string;
+} = {}): Promise<PagedAdminResult<ShopWithLicenseSummary>> {
+  const page = Math.max(0, params.page ?? 0);
+  const pageSize = Math.min(100, Math.max(1, params.pageSize ?? 25));
+
+  if (await shouldUseCloudAdmin()) {
+    try {
+      return await fetchCloudShopsPage({
+        page,
+        pageSize,
+        search: params.search,
+        statusFilter: params.statusFilter,
+      });
+    } catch (err) {
+      if (!isCloudNetworkError(err) || !canServeOfflineAdminCache()) throw err;
+    }
+  }
+
+  const db = await getDatabase();
+  const [shops, licenses, orders, regs] = await Promise.all([
+    db.getAllAsync<ShopRecord>('SELECT * FROM shops ORDER BY created_at DESC'),
+    db.getAllAsync<LicenseRecord>('SELECT * FROM licenses ORDER BY expiry_date DESC, created_at DESC'),
+    db.getAllAsync<PaymentOrderRecord>('SELECT * FROM payment_orders ORDER BY created_at DESC'),
+    db.getAllAsync<ShopRegistrationRecord>('SELECT * FROM shop_registrations ORDER BY created_at DESC'),
+  ]);
+
+  const now = nowIso();
+  const licByShop = new Map<string, LicenseRecord>();
+  for (const lic of licenses) {
+    if (!licByShop.has(lic.shop_id)) licByShop.set(lic.shop_id, lic);
+  }
+  const orderByShop = new Map<string, PaymentOrderRecord>();
+  for (const ord of orders) {
+    if (!orderByShop.has(ord.shop_id)) orderByShop.set(ord.shop_id, ord);
+  }
+  const regByShop = new Map<string, ShopRegistrationRecord>();
+  for (const reg of regs) {
+    if (!regByShop.has(reg.shop_id)) regByShop.set(reg.shop_id, reg);
+  }
+
+  const all = shops.map((shop) => {
+    const latestLicense = licByShop.get(shop.id) ?? null;
+    const effectiveStatus =
+      shop.account_status === 'suspended'
+        ? 'suspended'
+        : latestLicense
+          ? computeEffectiveLicenseStatus(latestLicense, now)
+          : shop.trial_expires_at && computeRemainingDays(shop.trial_expires_at, now) > 0
+            ? 'trial'
+            : shop.trial_expires_at
+              ? 'expired'
+              : 'pending_payment';
+    const rem = latestLicense
+      ? computeRemainingDays(latestLicense.expiry_date, now)
+      : shop.trial_expires_at
+        ? computeRemainingDays(shop.trial_expires_at, now)
+        : 0;
+
+    return {
+      shop,
+      latestLicense,
+      effectiveLicenseStatus: effectiveStatus,
+      remainingDays: rem,
+      latestPaymentStatus: orderByShop.get(shop.id)?.payment_status ?? null,
+      registrationStatus: regByShop.get(shop.id)?.status ?? null,
+    };
+  });
+
+  const q = (params.search ?? '').trim().toLowerCase();
+  const statusFilter = params.statusFilter ?? 'all';
+  const filtered = all.filter((item) => {
+    if (statusFilter !== 'all' && item.effectiveLicenseStatus !== statusFilter) return false;
+    if (!q) return true;
+    return (
+      item.shop.shop_name.toLowerCase().includes(q) ||
+      item.shop.shop_code.toLowerCase().includes(q) ||
+      item.shop.owner_name.toLowerCase().includes(q) ||
+      item.shop.phone.toLowerCase().includes(q) ||
+      (item.shop.gstin ?? '').toLowerCase().includes(q)
+    );
+  });
+
+  const items = filtered.slice(page * pageSize, page * pageSize + pageSize);
+  return {
+    items,
+    totalCount: filtered.length,
+    page,
+    pageSize,
+    hasMore: (page + 1) * pageSize < filtered.length,
+    source: 'sqlite_cache',
+    warning: (await shouldUseCloudAdmin())
+      ? 'Offline — showing cached local shops.'
+      : undefined,
+  };
+}
+
 export async function listShopsWithLicenseStatus(): Promise<ShopWithLicenseSummary[]> {
+  const adminSession = useAdminStore.getState().session;
+  if (isSupabaseConfigured && adminSession?.role === 'super_admin' && !adminSession.isSandboxMode) {
+    try {
+      const res = await listShopsWithLicenseStatusPage({ page: 0, pageSize: 100 });
+      return res.items;
+    } catch (err) {
+      if (!isCloudNetworkError(err)) throw err;
+    }
+  }
   const db = await getDatabase();
   const [shops, licenses, orders, regs] = await Promise.all([
     db.getAllAsync<ShopRecord>('SELECT * FROM shops ORDER BY created_at DESC'),
@@ -703,6 +1053,14 @@ export async function getShopFullDetail(shopId: string): Promise<{
   renewals: LicenseRenewalRecord[];
   registrations: ShopRegistrationRecord[];
 } | null> {
+  const adminSession = useAdminStore.getState().session;
+  if (isSupabaseConfigured && adminSession?.role === 'super_admin' && !adminSession.isSandboxMode) {
+    try {
+      return await fetchCloudShopFullDetail(shopId);
+    } catch (err) {
+      if (!isCloudNetworkError(err)) throw err;
+    }
+  }
   const db = await getDatabase();
   const shop = await db.getFirstAsync<ShopRecord>('SELECT * FROM shops WHERE id = ?', shopId);
   if (!shop) return null;
@@ -727,6 +1085,17 @@ export async function updatePermittedShopInfo(params: {
   email?: string | null;
 }): Promise<void> {
   assertAdminAction(params.actor, 'view_all_shops');
+  if (await shouldUseCloudAdmin()) {
+    await updateCloudPermittedShopInfo({
+      shopId: params.shopId,
+      shopName: params.shopName,
+      ownerName: params.ownerName,
+      category: params.category,
+      address: params.address,
+      email: params.email,
+    });
+    return;
+  }
   const ts = nowIso();
   await withDbTransaction(async (txn) => {
     const existing = await txn.getFirstAsync<ShopRecord>('SELECT * FROM shops WHERE id = ?', params.shopId);
@@ -768,6 +1137,14 @@ export async function setShopAccountStatus(params: {
 }): Promise<void> {
   assertAdminAction(params.actor, 'suspend_shop');
   if (!params.reason.trim()) throw new Error('Reason is required.');
+  if (await shouldUseCloudAdmin()) {
+    await setCloudShopAccountStatus({
+      shopId: params.shopId,
+      status: params.status,
+      reason: params.reason,
+    });
+    return;
+  }
   const ts = nowIso();
 
   await withDbTransaction(async (txn) => {
@@ -792,7 +1169,15 @@ export async function setShopAccountStatus(params: {
       );
     } else {
       await txn.runAsync(
-        "UPDATE licenses SET status = CASE WHEN expiry_date > ? THEN 'active' ELSE 'expired' END, suspended_reason = NULL, updated_at = ? WHERE shop_id = ? AND status = 'suspended'",
+        `UPDATE licenses
+         SET status = CASE
+               WHEN expiry_date <= ? THEN 'expired'
+               WHEN UPPER(TRIM(COALESCE(payment_reference, ''))) = 'FREE_TRIAL' OR plan_name = '7-Day Free Trial' THEN 'trial'
+               ELSE 'active'
+             END,
+             suspended_reason = NULL,
+             updated_at = ?
+         WHERE shop_id = ? AND status = 'suspended'`,
         ts,
         ts,
         shop.id,
@@ -1985,22 +2370,81 @@ export async function submitPaymentOrderProof(params: {
   });
 }
 
-export async function listPaymentOrders(statusFilter?: PaymentOrderStatus | 'all'): Promise<PaymentOrderRecord[]> {
+export async function listPaymentOrdersPage(params: {
+  page?: number;
+  pageSize?: number;
+  statusFilter?: PaymentOrderStatus | 'all';
+  search?: string;
+} = {}): Promise<PagedAdminResult<PaymentOrderRecord>> {
+  const page = Math.max(0, params.page ?? 0);
+  const pageSize = Math.min(100, Math.max(1, params.pageSize ?? 25));
+
+  if (await shouldUseCloudAdmin()) {
+    try {
+      return await fetchCloudPaymentOrdersPage({
+        page,
+        pageSize,
+        statusFilter: params.statusFilter,
+        search: params.search,
+      });
+    } catch (err) {
+      if (!isCloudNetworkError(err) || !canServeOfflineAdminCache()) throw err;
+    }
+  }
+
   const db = await getDatabase();
-  const rows = statusFilter && statusFilter !== 'all'
-    ? await db.getAllAsync<Omit<PaymentOrderRecord, 'is_renewal'> & { is_renewal: number }>(
-        'SELECT * FROM payment_orders WHERE payment_status = ? ORDER BY created_at DESC',
-        statusFilter,
+  const rows =
+    params.statusFilter && params.statusFilter !== 'all'
+      ? await db.getAllAsync<Omit<PaymentOrderRecord, 'is_renewal'> & { is_renewal: number }>(
+          'SELECT * FROM payment_orders WHERE payment_status = ? ORDER BY created_at DESC',
+          params.statusFilter,
+        )
+      : await db.getAllAsync<Omit<PaymentOrderRecord, 'is_renewal'> & { is_renewal: number }>(
+          'SELECT * FROM payment_orders ORDER BY created_at DESC',
+        );
+
+  const mapped = rows.map(mapRawPaymentOrder);
+  const q = (params.search ?? '').trim().toLowerCase();
+  const filtered = q
+    ? mapped.filter(
+        (o) =>
+          o.order_id.toLowerCase().includes(q) ||
+          (o.utr_number ?? '').toLowerCase().includes(q) ||
+          o.shop_name.toLowerCase().includes(q) ||
+          o.customer_name.toLowerCase().includes(q) ||
+          o.phone.toLowerCase().includes(q),
       )
-    : await db.getAllAsync<Omit<PaymentOrderRecord, 'is_renewal'> & { is_renewal: number }>(
-        'SELECT * FROM payment_orders ORDER BY created_at DESC',
-      );
-  return rows.map(mapRawPaymentOrder);
+    : mapped;
+
+  const items = filtered.slice(page * pageSize, page * pageSize + pageSize);
+  return {
+    items,
+    totalCount: filtered.length,
+    page,
+    pageSize,
+    hasMore: (page + 1) * pageSize < filtered.length,
+    source: 'sqlite_cache',
+    warning: (await shouldUseCloudAdmin())
+      ? 'Offline — showing cached payment orders.'
+      : undefined,
+  };
+}
+
+export async function listPaymentOrders(statusFilter?: PaymentOrderStatus | 'all'): Promise<PaymentOrderRecord[]> {
+  const res = await listPaymentOrdersPage({ page: 0, pageSize: 100, statusFilter });
+  return res.items;
 }
 
 export async function findDuplicateUtrOrders(utrNumber: string | null | undefined, excludeOrderId?: string): Promise<PaymentOrderRecord[]> {
   const norm = normalizeUtr(utrNumber);
   if (!norm) return [];
+  if (await shouldUseCloudAdmin()) {
+    try {
+      return await fetchCloudDuplicateUtrOrders(utrNumber, excludeOrderId);
+    } catch (err) {
+      if (!isCloudNetworkError(err) || !canServeOfflineAdminCache()) throw err;
+    }
+  }
   const db = await getDatabase();
   const rows = excludeOrderId
     ? await db.getAllAsync<Omit<PaymentOrderRecord, 'is_renewal'> & { is_renewal: number }>(
@@ -2021,6 +2465,9 @@ export async function approveAndActivatePaymentOrder(params: {
 }): Promise<{ license: LicenseRecord; renewal: LicenseRenewalRecord }> {
   assertAdminAction(params.actor, 'approve_payment');
   assertAdminAction(params.actor, 'activate_license');
+  if (await shouldUseCloudAdmin()) {
+    return approveCloudPaymentOrderAndActivate(params.paymentOrderId);
+  }
   const ts = nowIso();
 
   return withDbTransaction(async (txn) => {
@@ -2259,6 +2706,13 @@ export async function rejectPaymentOrder(params: {
 }): Promise<void> {
   assertAdminAction(params.actor, 'approve_payment');
   if (!params.reason.trim()) throw new Error('Rejection reason is required.');
+  if (await shouldUseCloudAdmin()) {
+    await rejectCloudPaymentOrder({
+      paymentOrderId: params.paymentOrderId,
+      reason: params.reason,
+    });
+    return;
+  }
   const ts = nowIso();
 
   await withDbTransaction(async (txn) => {
@@ -2320,6 +2774,13 @@ export async function requestPaymentOrderInfo(params: {
 }): Promise<void> {
   assertAdminAction(params.actor, 'approve_payment');
   if (!params.note.trim()) throw new Error('Clarification note is required.');
+  if (await shouldUseCloudAdmin()) {
+    await requestCloudPaymentOrderInfo({
+      paymentOrderId: params.paymentOrderId,
+      note: params.note,
+    });
+    return;
+  }
   const ts = nowIso();
 
   await withDbTransaction(async (txn) => {
@@ -2376,7 +2837,24 @@ export async function requestPaymentOrderInfo(params: {
 // LICENSES & RENEWAL DASHBOARD
 // ============================================================================
 
-export async function listLicensesWithShop(): Promise<(LicenseRecord & { shop_name: string; shop_code: string; effective_status: LicenseStatus; remaining_days: number })[]> {
+export async function listLicensesWithShopPage(params: {
+  page?: number;
+  pageSize?: number;
+  search?: string;
+} = {}): Promise<
+  PagedAdminResult<LicenseRecord & { shop_name: string; shop_code: string; effective_status: LicenseStatus; remaining_days: number }>
+> {
+  const page = Math.max(0, params.page ?? 0);
+  const pageSize = Math.min(100, Math.max(1, params.pageSize ?? 25));
+
+  if (await shouldUseCloudAdmin()) {
+    try {
+      return await fetchCloudLicensesPage({ page, pageSize, search: params.search });
+    } catch (err) {
+      if (!isCloudNetworkError(err) || !canServeOfflineAdminCache()) throw err;
+    }
+  }
+
   const db = await getDatabase();
   const rows = await db.getAllAsync<LicenseRecord & { shop_name: string; shop_code: string }>(
     `SELECT l.*, s.shop_name, s.shop_code
@@ -2385,13 +2863,41 @@ export async function listLicensesWithShop(): Promise<(LicenseRecord & { shop_na
      ORDER BY l.created_at DESC`,
   );
   const now = nowIso();
-  return rows.map((r) => ({
+  const mapped = rows.map((r) => ({
     ...r,
     shop_name: r.shop_name || 'Shop',
     shop_code: r.shop_code || r.shop_id,
     effective_status: computeEffectiveLicenseStatus(r, now),
     remaining_days: computeRemainingDays(r.expiry_date, now),
   }));
+  const q = (params.search ?? '').trim().toLowerCase();
+  const filtered = q
+    ? mapped.filter(
+        (l) =>
+          l.license_code.toLowerCase().includes(q) ||
+          l.shop_name.toLowerCase().includes(q) ||
+          l.plan_name.toLowerCase().includes(q) ||
+          (l.payment_reference ?? '').toLowerCase().includes(q),
+      )
+    : mapped;
+
+  const items = filtered.slice(page * pageSize, page * pageSize + pageSize);
+  return {
+    items,
+    totalCount: filtered.length,
+    page,
+    pageSize,
+    hasMore: (page + 1) * pageSize < filtered.length,
+    source: 'sqlite_cache',
+    warning: (await shouldUseCloudAdmin())
+      ? 'Offline — showing cached licenses.'
+      : undefined,
+  };
+}
+
+export async function listLicensesWithShop(): Promise<(LicenseRecord & { shop_name: string; shop_code: string; effective_status: LicenseStatus; remaining_days: number })[]> {
+  const res = await listLicensesWithShopPage({ page: 0, pageSize: 100 });
+  return res.items;
 }
 
 export async function setLicenseSuspension(params: {
@@ -2402,16 +2908,29 @@ export async function setLicenseSuspension(params: {
 }): Promise<void> {
   assertAdminAction(params.actor, 'activate_license');
   if (!params.reason.trim()) throw new Error('Reason is required.');
+  if (await shouldUseCloudAdmin()) {
+    await setCloudLicenseSuspension({
+      licenseId: params.licenseId,
+      suspend: params.suspend,
+      reason: params.reason,
+    });
+    return;
+  }
   const ts = nowIso();
 
   await withDbTransaction(async (txn) => {
     const lic = await txn.getFirstAsync<LicenseRecord>('SELECT * FROM licenses WHERE id = ?', params.licenseId);
     if (!lic) throw new Error('License not found.');
 
+    const isFreeTrial =
+      (lic.payment_reference ?? '').trim().toUpperCase() === 'FREE_TRIAL' ||
+      lic.plan_name === '7-Day Free Trial';
     const nextStatus = params.suspend
       ? 'suspended'
       : Date.parse(lic.expiry_date) > Date.parse(ts)
-        ? 'active'
+        ? isFreeTrial
+          ? 'trial'
+          : 'active'
         : 'expired';
 
     await txn.runAsync(
@@ -2451,6 +2970,14 @@ export async function manuallyExtendLicense(params: {
   }
   if (!params.reason.trim()) {
     throw new Error('An audit reason is required to extend validity.');
+  }
+
+  if (await shouldUseCloudAdmin()) {
+    return manuallyExtendCloudLicense({
+      licenseId: params.licenseId,
+      extraDays: params.extraDays,
+      reason: params.reason,
+    });
   }
 
   const ts = nowIso();
@@ -2523,6 +3050,13 @@ export interface RenewalDashboardSummary {
 }
 
 export async function getRenewalDashboardSummary(): Promise<RenewalDashboardSummary> {
+  if (await shouldUseCloudAdmin()) {
+    try {
+      return await fetchCloudRenewalDashboardSummary();
+    } catch (err) {
+      if (!isCloudNetworkError(err) || !canServeOfflineAdminCache()) throw err;
+    }
+  }
   const db = await getDatabase();
   const [orders, licenses, renewals] = await Promise.all([
     db.getAllAsync<{ payment_status: PaymentOrderStatus; is_renewal: number }>('SELECT payment_status, is_renewal FROM payment_orders'),
@@ -2568,6 +3102,13 @@ export async function getRenewalDashboardSummary(): Promise<RenewalDashboardSumm
 // ============================================================================
 
 export async function listAppReleases(): Promise<AppReleaseRecord[]> {
+  if (await shouldUseCloudAdmin()) {
+    try {
+      return await fetchCloudAppReleases();
+    } catch (err) {
+      if (!isCloudNetworkError(err) || !canServeOfflineAdminCache()) throw err;
+    }
+  }
   const db = await getDatabase();
   const rows = await db.getAllAsync<
     Omit<AppReleaseRecord, 'requires_native_apk' | 'is_current_active'> & {
@@ -2584,6 +3125,15 @@ export async function listAppReleases(): Promise<AppReleaseRecord[]> {
 }
 
 export async function getCurrentActiveAppRelease(): Promise<AppReleaseRecord | null> {
+  const adminSession = useAdminStore.getState().session;
+  if (isSupabaseConfigured && adminSession?.role === 'super_admin' && !adminSession.isSandboxMode) {
+    try {
+      const releases = await fetchCloudAppReleases();
+      return releases.find((r) => r.status === 'published' && r.is_current_active) ?? null;
+    } catch (err) {
+      if (!isCloudNetworkError(err)) throw err;
+    }
+  }
   const db = await getDatabase();
   const row = await db.getFirstAsync<
     Omit<AppReleaseRecord, 'requires_native_apk' | 'is_current_active'> & {
@@ -2627,6 +3177,22 @@ export async function publishAppRelease(params: {
   }
   if (!isValidSha256Hex(params.apkSha256)) {
     throw new Error('APK SHA-256 checksum must be a 64-character hexadecimal digest.');
+  }
+
+  if (await shouldUseCloudAdmin()) {
+    return publishCloudAppRelease({
+      version: params.version,
+      minSupportedVersion: params.minSupportedVersion,
+      runtimeVersion: params.runtimeVersion,
+      releaseChannel: params.releaseChannel,
+      otaChannel: params.otaChannel,
+      updateType: params.updateType,
+      apkUrl: params.apkUrl,
+      apkSizeLabel: params.apkSizeLabel,
+      apkSha256: params.apkSha256,
+      releaseNotes: params.releaseNotes,
+      requiresNativeApk: params.requiresNativeApk,
+    });
   }
 
   const ts = nowIso();
@@ -2707,6 +3273,14 @@ export async function updateReleaseStatus(params: {
   reason: string;
 }): Promise<void> {
   assertAdminAction(params.actor, 'publish_update');
+  if (await shouldUseCloudAdmin()) {
+    await updateCloudReleaseStatus({
+      releaseId: params.releaseId,
+      action: params.action,
+      reason: params.reason,
+    });
+    return;
+  }
   const ts = nowIso();
 
   await withDbTransaction(async (txn) => {
@@ -2746,6 +3320,13 @@ export async function rollbackToAppRelease(params: {
 }): Promise<void> {
   assertAdminAction(params.actor, 'publish_update');
   if (!params.reason.trim()) throw new Error('Rollback reason is required.');
+  if (await shouldUseCloudAdmin()) {
+    await rollbackCloudToAppRelease({
+      targetReleaseId: params.targetReleaseId,
+      reason: params.reason,
+    });
+    return;
+  }
   const ts = nowIso();
 
   await withDbTransaction(async (txn) => {
@@ -2848,10 +3429,100 @@ export async function createSupportTicket(input: {
       ticket.updated_at,
     );
     return ticket;
+  }).then(async (ticket) => {
+    if (isSupabaseConfigured) {
+      try {
+        const supabase = getSupabase();
+        const { data: sess } = (await supabase?.auth.getSession()) ?? { data: { session: null } };
+        if (supabase && sess?.session) {
+          await supabase.from('support_tickets').insert({
+            id: ticket.id,
+            ticket_code: ticket.ticket_code,
+            shop_id: ticket.shop_id,
+            shop_name: ticket.shop_name,
+            customer_name: ticket.customer_name,
+            phone: ticket.phone,
+            category: ticket.category,
+            message: ticket.message,
+            status: 'pending',
+          });
+        }
+      } catch {
+        // Preserve local SQLite ticket when offline or cloud insert fails
+      }
+    }
+    return ticket;
   });
 }
 
+export async function listSupportTicketsPage(params: {
+  page?: number;
+  pageSize?: number;
+  statusFilter?: SupportTicketStatus | 'all';
+  search?: string;
+} = {}): Promise<PagedAdminResult<SupportTicketRecord>> {
+  const page = Math.max(0, params.page ?? 0);
+  const pageSize = Math.min(100, Math.max(1, params.pageSize ?? 25));
+
+  if (await shouldUseCloudAdmin()) {
+    try {
+      return await fetchCloudSupportTicketsPage({
+        page,
+        pageSize,
+        statusFilter: params.statusFilter,
+        search: params.search,
+      });
+    } catch (err) {
+      if (!isCloudNetworkError(err) || !canServeOfflineAdminCache()) throw err;
+    }
+  }
+
+  const db = await getDatabase();
+  const rows =
+    params.statusFilter && params.statusFilter !== 'all'
+      ? await db.getAllAsync<SupportTicketRecord>(
+          'SELECT * FROM support_tickets WHERE status = ? ORDER BY created_at DESC',
+          params.statusFilter,
+        )
+      : await db.getAllAsync<SupportTicketRecord>(
+          'SELECT * FROM support_tickets ORDER BY created_at DESC',
+        );
+
+  const q = (params.search ?? '').trim().toLowerCase();
+  const filtered = q
+    ? rows.filter(
+        (t) =>
+          t.ticket_code.toLowerCase().includes(q) ||
+          t.shop_name.toLowerCase().includes(q) ||
+          t.customer_name.toLowerCase().includes(q) ||
+          t.phone.toLowerCase().includes(q),
+      )
+    : rows;
+
+  const items = filtered.slice(page * pageSize, page * pageSize + pageSize);
+  return {
+    items,
+    totalCount: filtered.length,
+    page,
+    pageSize,
+    hasMore: (page + 1) * pageSize < filtered.length,
+    source: 'sqlite_cache',
+    warning: (await shouldUseCloudAdmin())
+      ? 'Offline — showing cached support tickets.'
+      : undefined,
+  };
+}
+
 export async function listSupportTickets(shopId?: string): Promise<SupportTicketRecord[]> {
+  const adminSession = useAdminStore.getState().session;
+  if (!shopId && isSupabaseConfigured && adminSession?.role === 'super_admin' && !adminSession.isSandboxMode) {
+    try {
+      const res = await listSupportTicketsPage({ page: 0, pageSize: 100 });
+      return res.items;
+    } catch (err) {
+      if (!isCloudNetworkError(err)) throw err;
+    }
+  }
   const db = await getDatabase();
   if (shopId) {
     return db.getAllAsync<SupportTicketRecord>(
@@ -2870,6 +3541,14 @@ export async function replySupportTicket(params: {
 }): Promise<void> {
   assertAdminAction(params.actor, 'reply_support');
   if (!params.reply.trim()) throw new Error('Reply text cannot be empty.');
+  if (await shouldUseCloudAdmin()) {
+    await replyCloudSupportTicket({
+      ticketId: params.ticketId,
+      reply: params.reply,
+      markResolved: params.markResolved,
+    });
+    return;
+  }
   const ts = nowIso();
 
   await withDbTransaction(async (txn) => {
@@ -2916,6 +3595,14 @@ export async function createSalesman(params: {
   if (!params.name.trim() || !params.phone.trim()) {
     throw new Error('Salesman name and mobile number are required.');
   }
+  if (await shouldUseCloudAdmin()) {
+    return createCloudSalesman({
+      name: params.name,
+      phone: params.phone,
+      email: params.email,
+      territory: params.territory,
+    });
+  }
   const ts = nowIso();
   const db = await getDatabase();
   const record: SalesmanRecord = {
@@ -2955,6 +3642,13 @@ export async function createSalesman(params: {
 }
 
 export async function listSalesmen(): Promise<SalesmanRecord[]> {
+  if (await shouldUseCloudAdmin()) {
+    try {
+      return await fetchCloudSalesmen();
+    } catch (err) {
+      if (!isCloudNetworkError(err) || !canServeOfflineAdminCache()) throw err;
+    }
+  }
   const db = await getDatabase();
   const rows = await db.getAllAsync<Omit<SalesmanRecord, 'is_active'> & { is_active: number }>(
     'SELECT * FROM salesmen ORDER BY created_at DESC',
@@ -2962,7 +3656,55 @@ export async function listSalesmen(): Promise<SalesmanRecord[]> {
   return rows.map((r) => ({ ...r, is_active: Boolean(r.is_active) }));
 }
 
+export interface AdminDashboardResult {
+  metrics: AdminDashboardMetrics;
+  activeRelease: AppReleaseRecord | null;
+  source: 'supabase' | 'sqlite_cache';
+  warning?: string;
+}
+
+export async function getAdminDashboardData(filter: AdminDateFilter): Promise<AdminDashboardResult> {
+  const { fromIso, toIso } = resolveDateFilterWindow(filter);
+  const monthWindow = resolveDateFilterWindow({ preset: 'this_month' });
+
+  if (await shouldUseCloudAdmin()) {
+    try {
+      const cloud = await fetchCloudDashboardData({
+        fromIso,
+        toIso,
+        monthFromIso: monthWindow.fromIso,
+        monthToIso: monthWindow.toIso,
+      });
+      return {
+        metrics: cloud.metrics,
+        activeRelease: cloud.activeRelease,
+        source: 'supabase',
+      };
+    } catch (err) {
+      if (!isCloudNetworkError(err) || !canServeOfflineAdminCache()) throw err;
+    }
+  }
+
+  const [metrics, activeRelease] = await Promise.all([
+    computeLocalDashboardMetrics(filter),
+    getCurrentActiveAppRelease(),
+  ]);
+  return {
+    metrics,
+    activeRelease,
+    source: 'sqlite_cache',
+    warning: (await shouldUseCloudAdmin())
+      ? 'Offline — showing cached local Admin metrics.'
+      : undefined,
+  };
+}
+
 export async function getAdminDashboardMetrics(filter: AdminDateFilter): Promise<AdminDashboardMetrics> {
+  const res = await getAdminDashboardData(filter);
+  return res.metrics;
+}
+
+async function computeLocalDashboardMetrics(filter: AdminDateFilter): Promise<AdminDashboardMetrics> {
   const db = await getDatabase();
   const { fromIso, toIso } = resolveDateFilterWindow(filter);
   const monthWindow = resolveDateFilterWindow({ preset: 'this_month' });

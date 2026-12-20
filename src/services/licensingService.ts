@@ -232,6 +232,20 @@ function normalizePhone(raw: string | null | undefined): string {
   return digits.length > 10 ? digits.slice(-10) : digits;
 }
 
+export function normalizeTrialPhone(raw: string | null | undefined): string | null {
+  const digits = (raw ?? '').replace(/\D/g, '');
+  if (digits.length < 8) return null;
+  if (/^(\d)\1+$/.test(digits)) return null;
+  const tail = digits.length >= 10 ? digits.slice(-10) : digits;
+  if (/^(\d)\1+$/.test(tail)) return null;
+  return tail;
+}
+
+export function normalizeTrialEmail(raw: string | null | undefined): string | null {
+  const trimmed = (raw ?? '').trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 export function evaluateRegistrationDuplicates(
   candidate: {
     phone: string;

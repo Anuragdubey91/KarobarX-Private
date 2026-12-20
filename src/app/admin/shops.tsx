@@ -1,6 +1,7 @@
-import { Building2 } from 'lucide-react-native';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Building2, RefreshCw } from 'lucide-react-native';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { AdminCloudStatusBar, AdminPaginationBar } from '@/components/admin/AdminListControls';
 import { AdminShell } from '@/components/admin/AdminShell';
 import { Badge, Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
@@ -13,7 +14,7 @@ import { SearchBar } from '@/components/ui/SearchBar';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
   getShopFullDetail,
-  listShopsWithLicenseStatus,
+  listShopsWithLicenseStatusPage,
   setShopAccountStatus,
   updatePermittedShopInfo,
   type ShopWithLicenseSummary,
@@ -40,6 +41,13 @@ export default function AdminShopsScreen() {
   const [rows, setRows] = useState<ShopWithLicenseSummary[]>([]);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [page, setPage] = useState(0);
+  const [totalCount, setTotalCount] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [dataSource, setDataSource] = useState<'supabase' | 'sqlite_cache'>('sqlite_cache');
+  const [cloudWarning, setCloudWarning] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
   const [selectedDetail, setSelectedDetail] = useState<Awaited<ReturnType<typeof getShopFullDetail>>>(null);
 
   const [editShopName, setEditShopName] = useState('');
@@ -57,46 +65,72 @@ export default function AdminShopsScreen() {
   const [statusReason, setStatusReason] = useState('');
   const [busyStatus, setBusyStatus] = useState(false);
 
-  const loadShops = useCallback(async () => {
-    const data = await listShopsWithLicenseStatus();
-    setRows(data);
-  }, []);
+  const PAGE_SIZE = 20;
+
+  const loadShops = useCallback(async (targetPage = page) => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const res = await listShopsWithLicenseStatusPage({
+        page: targetPage,
+        pageSize: PAGE_SIZE,
+        search,
+        statusFilter,
+      });
+      setRows(res.items);
+      setTotalCount(res.totalCount);
+      setHasMore(res.hasMore);
+      setDataSource(res.source);
+      setCloudWarning(res.warning ?? null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to load shops');
+    } finally {
+      setLoading(false);
+    }
+  }, [page, search, statusFilter]);
 
   useEffect(() => {
     if (session?.role !== 'super_admin') return;
     let active = true;
-    listShopsWithLicenseStatus().then((data) => {
-      if (active) setRows(data);
-    });
+    listShopsWithLicenseStatusPage({
+      page,
+      pageSize: PAGE_SIZE,
+      search,
+      statusFilter,
+    })
+      .then((res) => {
+        if (!active) return;
+        setLoadError(null);
+        setRows(res.items);
+        setTotalCount(res.totalCount);
+        setHasMore(res.hasMore);
+        setDataSource(res.source);
+        setCloudWarning(res.warning ?? null);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(err instanceof Error ? err.message : 'Unable to load shops');
+        setLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [session?.role]);
-
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return rows.filter((item) => {
-      if (statusFilter !== 'all' && item.effectiveLicenseStatus !== statusFilter) return false;
-      if (!q) return true;
-      return (
-        item.shop.shop_name.toLowerCase().includes(q) ||
-        item.shop.shop_code.toLowerCase().includes(q) ||
-        item.shop.owner_name.toLowerCase().includes(q) ||
-        item.shop.phone.toLowerCase().includes(q) ||
-        (item.shop.gstin ?? '').toLowerCase().includes(q)
-      );
-    });
-  }, [rows, search, statusFilter]);
+  }, [page, search, session?.role, statusFilter]);
 
   const openDetail = async (shopId: string) => {
-    const detail = await getShopFullDetail(shopId);
-    if (!detail) return;
-    setSelectedDetail(detail);
-    setEditShopName(detail.shop.shop_name);
-    setEditOwnerName(detail.shop.owner_name);
-    setEditCategory(detail.shop.category);
-    setEditAddress(detail.shop.address ?? '');
-    setEditEmail(detail.shop.email ?? '');
+    try {
+      const detail = await getShopFullDetail(shopId);
+      if (!detail) return;
+      setSelectedDetail(detail);
+      setEditShopName(detail.shop.shop_name);
+      setEditOwnerName(detail.shop.owner_name);
+      setEditCategory(detail.shop.category);
+      setEditAddress(detail.shop.address ?? '');
+      setEditEmail(detail.shop.email ?? '');
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Failed to load shop details');
+    }
   };
 
   const handleSaveShopInfo = async () => {
@@ -157,11 +191,26 @@ export default function AdminShopsScreen() {
     <AdminShell
       title="Shop Management"
       subtitle="Search shops, inspect licenses & payment history, edit permitted details, or suspend/reactivate (deletion blocked)"
+      headerAction={
+        <Button
+          title="Refresh"
+          variant="outline"
+          size="sm"
+          icon={<RefreshCw size={14} color={colors.textPrimary} />}
+          onPress={() => loadShops(page)}
+          loading={loading}
+        />
+      }
     >
       <View style={{ gap: Spacing.md }}>
+        <AdminCloudStatusBar source={dataSource} warning={cloudWarning} error={loadError} />
+
         <SearchBar
           value={search}
-          onChangeText={setSearch}
+          onChangeText={(txt) => {
+            setPage(0);
+            setSearch(txt);
+          }}
           placeholder="Search Shop Name, Shop ID, Owner, Phone or GSTIN..."
         />
 
@@ -171,7 +220,10 @@ export default function AdminShopsScreen() {
             return (
               <Pressable
                 key={f.id}
-                onPress={() => setStatusFilter(f.id)}
+                onPress={() => {
+                  setPage(0);
+                  setStatusFilter(f.id);
+                }}
                 style={[
                   styles.filterChip,
                   {
@@ -194,14 +246,14 @@ export default function AdminShopsScreen() {
           })}
         </View>
 
-        {filtered.length === 0 ? (
+        {rows.length === 0 ? (
           <EmptyState
             icon={<Building2 size={24} color={colors.textMuted} />}
             title="No matching shops found"
             description="Registered shops appear once submitted via Registration Approval or onboarding."
           />
         ) : (
-          filtered.map((item) => {
+          rows.map((item) => {
             const { shop, latestLicense, effectiveLicenseStatus, remainingDays, latestPaymentStatus } = item;
             return (
               <Card key={shop.id}>
@@ -262,6 +314,15 @@ export default function AdminShopsScreen() {
             );
           })
         )}
+
+        <AdminPaginationBar
+          page={page}
+          pageSize={PAGE_SIZE}
+          totalCount={totalCount}
+          hasMore={hasMore}
+          loading={loading}
+          onPageChange={setPage}
+        />
       </View>
 
       {/* Shop Detail & Edit Modal */}

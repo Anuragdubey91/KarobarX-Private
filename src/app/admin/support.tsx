@@ -1,20 +1,22 @@
 import { type Href, router } from 'expo-router';
-import { LifeBuoy, Users } from 'lucide-react-native';
+import { LifeBuoy, RefreshCw, Users } from 'lucide-react-native';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { AdminCloudStatusBar, AdminPaginationBar } from '@/components/admin/AdminListControls';
 import { AdminShell } from '@/components/admin/AdminShell';
 import { Badge, Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Input } from '@/components/ui/Input';
 import { KeyboardSafeModal } from '@/components/ui/KeyboardSafeModal';
+import { SearchBar } from '@/components/ui/SearchBar';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
   createSalesman,
-  listAuditLogs,
+  listAuditLogsPage,
   listSalesmen,
-  listShopsWithLicenseStatus,
-  listSupportTickets,
+  listShopsWithLicenseStatusPage,
+  listSupportTicketsPage,
   replySupportTicket,
   type ShopWithLicenseSummary,
 } from '@/database/repositories/adminRepo';
@@ -31,10 +33,21 @@ export default function AdminSupportAndLogsScreen() {
   const showToast = useToastStore((s) => s.show);
 
   const [tab, setTab] = useState<TabKey>('customers');
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(0);
+  const [totalCount, setTotalCount] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [dataSource, setDataSource] = useState<'supabase' | 'sqlite_cache'>('sqlite_cache');
+  const [cloudWarning, setCloudWarning] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
   const [customers, setCustomers] = useState<ShopWithLicenseSummary[]>([]);
   const [tickets, setTickets] = useState<SupportTicketRecord[]>([]);
   const [salesmen, setSalesmen] = useState<SalesmanRecord[]>([]);
   const [logs, setLogs] = useState<AdminActivityLogRecord[]>([]);
+
+  const PAGE_SIZE = 25;
 
   const [replyTarget, setReplyTarget] = useState<SupportTicketRecord | null>(null);
   const [replyText, setReplyText] = useState('');
@@ -46,37 +59,77 @@ export default function AdminSupportAndLogsScreen() {
   const [addingSalesman, setAddingSalesman] = useState(false);
 
   const loadAll = useCallback(async () => {
-    const [c, t, s, l] = await Promise.all([
-      listShopsWithLicenseStatus(),
-      listSupportTickets(),
-      listSalesmen(),
-      listAuditLogs(150),
-    ]);
-    setCustomers(c);
-    setTickets(t);
-    setSalesmen(s);
-    setLogs(l);
-  }, []);
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const [cRes, tRes, s, lRes] = await Promise.all([
+        listShopsWithLicenseStatusPage({ page: tab === 'customers' ? page : 0, pageSize: PAGE_SIZE, search: tab === 'customers' ? search : '' }),
+        listSupportTicketsPage({ page: tab === 'tickets' ? page : 0, pageSize: PAGE_SIZE, search: tab === 'tickets' ? search : '' }),
+        listSalesmen(),
+        listAuditLogsPage({ page: tab === 'audit' ? page : 0, pageSize: PAGE_SIZE, search: tab === 'audit' ? search : '' }),
+      ]);
+      setCustomers(cRes.items);
+      setTickets(tRes.items);
+      setSalesmen(s);
+      setLogs(lRes.items);
+      const activePageRes = tab === 'customers' ? cRes : tab === 'tickets' ? tRes : tab === 'audit' ? lRes : null;
+      if (activePageRes) {
+        setTotalCount(activePageRes.totalCount);
+        setHasMore(activePageRes.hasMore);
+        setDataSource(activePageRes.source);
+        setCloudWarning(activePageRes.warning ?? null);
+      } else {
+        setTotalCount(s.length);
+        setHasMore(false);
+        setDataSource(cRes.source);
+        setCloudWarning(cRes.warning ?? null);
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to load support and audit records');
+    } finally {
+      setLoading(false);
+    }
+  }, [page, search, tab]);
 
   useEffect(() => {
     if (session?.role !== 'super_admin') return;
     let active = true;
     Promise.all([
-      listShopsWithLicenseStatus(),
-      listSupportTickets(),
+      listShopsWithLicenseStatusPage({ page: tab === 'customers' ? page : 0, pageSize: PAGE_SIZE, search: tab === 'customers' ? search : '' }),
+      listSupportTicketsPage({ page: tab === 'tickets' ? page : 0, pageSize: PAGE_SIZE, search: tab === 'tickets' ? search : '' }),
       listSalesmen(),
-      listAuditLogs(150),
-    ]).then(([c, t, s, l]) => {
-      if (!active) return;
-      setCustomers(c);
-      setTickets(t);
-      setSalesmen(s);
-      setLogs(l);
-    });
+      listAuditLogsPage({ page: tab === 'audit' ? page : 0, pageSize: PAGE_SIZE, search: tab === 'audit' ? search : '' }),
+    ])
+      .then(([cRes, tRes, s, lRes]) => {
+        if (!active) return;
+        setLoadError(null);
+        setCustomers(cRes.items);
+        setTickets(tRes.items);
+        setSalesmen(s);
+        setLogs(lRes.items);
+        const activePageRes = tab === 'customers' ? cRes : tab === 'tickets' ? tRes : tab === 'audit' ? lRes : null;
+        if (activePageRes) {
+          setTotalCount(activePageRes.totalCount);
+          setHasMore(activePageRes.hasMore);
+          setDataSource(activePageRes.source);
+          setCloudWarning(activePageRes.warning ?? null);
+        } else {
+          setTotalCount(s.length);
+          setHasMore(false);
+          setDataSource(cRes.source);
+          setCloudWarning(cRes.warning ?? null);
+        }
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(err instanceof Error ? err.message : 'Unable to load support and audit records');
+        setLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [session?.role]);
+  }, [page, search, session?.role, tab]);
 
   const handleSendReply = async () => {
     if (!replyTarget || !session) return;
@@ -126,8 +179,31 @@ export default function AdminSupportAndLogsScreen() {
     <AdminShell
       title="Customers, Support, Sales Team & Audit Logs"
       subtitle="Customer directory, real support tickets, salesman onboarding roster, and immutable Admin audit trail"
+      headerAction={
+        <Button
+          title="Refresh"
+          variant="outline"
+          size="sm"
+          icon={<RefreshCw size={14} color={colors.textPrimary} />}
+          onPress={loadAll}
+          loading={loading}
+        />
+      }
     >
       <View style={{ gap: Spacing.md }}>
+        <AdminCloudStatusBar source={dataSource} warning={cloudWarning} error={loadError} />
+
+        {tab !== 'salesmen' ? (
+          <SearchBar
+            value={search}
+            onChangeText={(txt) => {
+              setPage(0);
+              setSearch(txt);
+            }}
+            placeholder="Search customers, support tickets, or audit actions..."
+          />
+        ) : null}
+
         <View style={styles.tabRow}>
           {(
             [
@@ -141,7 +217,10 @@ export default function AdminSupportAndLogsScreen() {
             return (
               <Pressable
                 key={item.id}
-                onPress={() => setTab(item.id)}
+                onPress={() => {
+                  setPage(0);
+                  setTab(item.id);
+                }}
                 style={[
                   styles.tabChip,
                   {
@@ -298,6 +377,17 @@ export default function AdminSupportAndLogsScreen() {
               ))
             )}
           </Card>
+        ) : null}
+
+        {tab !== 'salesmen' ? (
+          <AdminPaginationBar
+            page={page}
+            pageSize={PAGE_SIZE}
+            totalCount={totalCount}
+            hasMore={hasMore}
+            loading={loading}
+            onPageChange={setPage}
+          />
         ) : null}
       </View>
 

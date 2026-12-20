@@ -1,6 +1,7 @@
-import { ClipboardCheck, Plus } from 'lucide-react-native';
+import { ClipboardCheck, Plus, RefreshCw } from 'lucide-react-native';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { AdminCloudStatusBar, AdminPaginationBar } from '@/components/admin/AdminListControls';
 import { AdminShell } from '@/components/admin/AdminShell';
 import { Badge, Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
@@ -8,12 +9,12 @@ import { EmptyState } from '@/components/ui/EmptyState';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { KeyboardSafeModal } from '@/components/ui/KeyboardSafeModal';
+import { SearchBar } from '@/components/ui/SearchBar';
 import { BUSINESS_CATEGORIES } from '@/constants/categories';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
   approveRegistration,
-  listRegistrations,
-  listRegistrationsBySalesman,
+  listRegistrationsPage,
   rejectRegistration,
   requestRegistrationInfo,
   submitShopRegistration,
@@ -38,8 +39,18 @@ export default function AdminRegistrationsScreen() {
   const isSalesman = session?.role === 'salesman';
 
   const [filter, setFilter] = useState<ShopRegistrationStatus | 'all'>('pending');
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(0);
+  const [totalCount, setTotalCount] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [dataSource, setDataSource] = useState<'supabase' | 'sqlite_cache'>('sqlite_cache');
+  const [cloudWarning, setCloudWarning] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
   const [rows, setRows] = useState<ShopRegistrationRecord[]>([]);
   const [showNewModal, setShowNewModal] = useState(false);
+
+  const PAGE_SIZE = 20;
 
   const [shopName, setShopName] = useState('');
   const [ownerName, setOwnerName] = useState('');
@@ -58,24 +69,52 @@ export default function AdminRegistrationsScreen() {
   const [actionBusy, setActionBusy] = useState(false);
 
   const fetchRegistrations = useCallback(async () => {
-    if (!session) return [];
-    if (isSalesman) {
-      const data = await listRegistrationsBySalesman(session.userId);
-      return filter === 'all' ? data : data.filter((r) => r.status === filter);
-    }
-    return listRegistrations(filter);
-  }, [filter, isSalesman, session]);
+    if (!session) return null;
+    return listRegistrationsPage({
+      page,
+      pageSize: PAGE_SIZE,
+      statusFilter: filter,
+      search,
+      salesmanOnly: isSalesman,
+    });
+  }, [filter, isSalesman, page, search, session]);
 
   const loadData = useCallback(async () => {
-    const data = await fetchRegistrations();
-    setRows(data);
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const res = await fetchRegistrations();
+      if (!res) return;
+      setRows(res.items);
+      setTotalCount(res.totalCount);
+      setHasMore(res.hasMore);
+      setDataSource(res.source);
+      setCloudWarning(res.warning ?? null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed to load registrations');
+    } finally {
+      setLoading(false);
+    }
   }, [fetchRegistrations]);
 
   useEffect(() => {
     let active = true;
-    fetchRegistrations().then((data) => {
-      if (active) setRows(data);
-    });
+    fetchRegistrations()
+      .then((res) => {
+        if (!active || !res) return;
+        setLoadError(null);
+        setRows(res.items);
+        setTotalCount(res.totalCount);
+        setHasMore(res.hasMore);
+        setDataSource(res.source);
+        setCloudWarning(res.warning ?? null);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(err instanceof Error ? err.message : 'Failed to load registrations');
+        setLoading(false);
+      });
     return () => {
       active = false;
     };
@@ -181,22 +220,46 @@ export default function AdminRegistrationsScreen() {
       }
       requireSuperAdmin={false}
       headerAction={
-        <Button
-          title="New Registration"
-          size="sm"
-          icon={<Plus size={14} color="#FFFFFF" />}
-          onPress={() => setShowNewModal(true)}
-        />
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <Button
+            title="Refresh"
+            size="sm"
+            variant="outline"
+            icon={<RefreshCw size={14} color={colors.textPrimary} />}
+            onPress={loadData}
+            loading={loading}
+          />
+          <Button
+            title="New Registration"
+            size="sm"
+            icon={<Plus size={14} color="#FFFFFF" />}
+            onPress={() => setShowNewModal(true)}
+          />
+        </View>
       }
     >
       <View style={{ gap: Spacing.md }}>
+        <AdminCloudStatusBar source={dataSource} warning={cloudWarning} error={loadError} />
+
+        <SearchBar
+          value={search}
+          onChangeText={(txt) => {
+            setPage(0);
+            setSearch(txt);
+          }}
+          placeholder="Search Shop, Reg Code, Owner, Phone, GSTIN..."
+        />
+
         <View style={styles.chipRow}>
           {REG_FILTERS.map((f) => {
             const active = filter === f.id;
             return (
               <Pressable
                 key={f.id}
-                onPress={() => setFilter(f.id)}
+                onPress={() => {
+                  setPage(0);
+                  setFilter(f.id);
+                }}
                 style={[
                   styles.filterChip,
                   {
@@ -319,6 +382,15 @@ export default function AdminRegistrationsScreen() {
             </Card>
           ))
         )}
+
+        <AdminPaginationBar
+          page={page}
+          pageSize={PAGE_SIZE}
+          totalCount={totalCount}
+          hasMore={hasMore}
+          loading={loading}
+          onPageChange={setPage}
+        />
       </View>
 
       {/* New Registration Modal */}
