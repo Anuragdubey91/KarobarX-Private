@@ -109,10 +109,17 @@ export async function markOutboxItemSynced(
   await withDbTransaction(async (txn) => {
     await txn.runAsync('DELETE FROM sync_outbox WHERE id = ?', item.id);
     if (allowedTables.has(item.table_name)) {
-      await txn.runAsync(
-        `UPDATE ${item.table_name} SET sync_status = 'synced' WHERE id = ?`,
+      const remaining = await txn.getFirstAsync<{ cnt: number }>(
+        'SELECT COUNT(*) as cnt FROM sync_outbox WHERE table_name = ? AND record_id = ?',
+        item.table_name,
         item.record_id,
       );
+      if ((remaining?.cnt ?? 0) === 0) {
+        await txn.runAsync(
+          `UPDATE ${item.table_name} SET sync_status = 'synced' WHERE id = ?`,
+          item.record_id,
+        );
+      }
     }
   });
 }

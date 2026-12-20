@@ -113,7 +113,7 @@ async function runSyncInternal(businessId: string, forceRetry: boolean): Promise
       await resetFailedOutboxRetries(businessId);
     }
 
-    // 1. Push local outbox in dependency order
+    // 1. Push local outbox in dependency order (Pass 1: parent & child records; defer converted_sale_id until sales exist)
     let pushed = 0;
     const dueItems = await getDueOutboxItems(businessId, 200);
     const ordered = [...dueItems].sort((a, b) => {
@@ -122,6 +122,15 @@ async function runSyncInternal(businessId: string, forceRetry: boolean): Promise
       if (idxA !== idxB) return idxA - idxB;
       return a.created_at < b.created_at ? -1 : 1;
     });
+
+    interface DeferredConversion {
+      item: (typeof ordered)[number];
+      payload: Record<string, unknown>;
+      convertedSaleId: string;
+    }
+
+    const deferredConversions: DeferredConversion[] = [];
+    const syncedSaleIds = new Set<string>();
 
     for (const item of ordered) {
       try {
@@ -149,6 +158,29 @@ async function runSyncInternal(businessId: string, forceRetry: boolean): Promise
           // Newer cloud data wins — drop older local push; pull phase will bring latest cloud row
           await markOutboxItemSynced(item);
           pushed += 1;
+          continue;
+        }
+
+        // Two-pass safeguard: quotations/delivery_orders must exist before sales.quotation_id/delivery_order_id,
+        // while converted_sale_id requires sales(id) to exist first. Push with converted_sale_id=null if new, then link in Pass 2.
+        const isConvertibleParent =
+          (item.table_name === 'quotations' || item.table_name === 'delivery_orders') &&
+          typeof payload.converted_sale_id === 'string' &&
+          payload.converted_sale_id.trim().length > 0;
+
+        if (isConvertibleParent) {
+          const convertedSaleId = String(payload.converted_sale_id).trim();
+          if (!cloudRow?.id) {
+            const pass1Payload = { ...payload, converted_sale_id: null };
+            const { error: pass1Err } = await supabase
+              .from(item.table_name)
+              .upsert(pass1Payload, { onConflict: 'id' });
+            if (pass1Err) {
+              throw new Error(pass1Err.message);
+            }
+          }
+          // Keep outbox item pending until Pass 2 links converted_sale_id after the sale exists on cloud
+          deferredConversions.push({ item, payload, convertedSaleId });
           continue;
         }
 
@@ -209,6 +241,9 @@ async function runSyncInternal(businessId: string, forceRetry: boolean): Promise
               upsertErr.message.includes('event_key')
             ) {
               await markOutboxItemSynced(item);
+              if (item.table_name === 'sales') {
+                syncedSaleIds.add(item.record_id);
+              }
               pushed += 1;
               continue;
             }
@@ -217,10 +252,53 @@ async function runSyncInternal(businessId: string, forceRetry: boolean): Promise
         }
 
         await markOutboxItemSynced(item);
+        if (item.table_name === 'sales') {
+          syncedSaleIds.add(item.record_id);
+        }
         pushed += 1;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Sync push failed';
         await markOutboxItemFailed(item.id, item.attempts, msg);
+      }
+    }
+
+    // Pass 2: Link converted_sale_id on quotations & delivery_orders only once the referenced sale exists on Supabase
+    for (const def of deferredConversions) {
+      try {
+        let saleReady = syncedSaleIds.has(def.convertedSaleId);
+        if (!saleReady) {
+          const { data: cloudSale, error: saleCheckErr } = await supabase
+            .from('sales')
+            .select('id')
+            .eq('id', def.convertedSaleId)
+            .maybeSingle();
+          if (saleCheckErr) {
+            throw new Error(saleCheckErr.message);
+          }
+          saleReady = Boolean(cloudSale?.id);
+        }
+
+        if (!saleReady) {
+          await markOutboxItemFailed(
+            def.item.id,
+            def.item.attempts,
+            `Converted sale ${def.convertedSaleId} is not yet synced on cloud; conversion link deferred safely.`,
+          );
+          continue;
+        }
+
+        const { error: linkErr } = await supabase
+          .from(def.item.table_name)
+          .upsert(def.payload, { onConflict: 'id' });
+        if (linkErr) {
+          throw new Error(linkErr.message);
+        }
+
+        await markOutboxItemSynced(def.item);
+        pushed += 1;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to link converted_sale_id';
+        await markOutboxItemFailed(def.item.id, def.item.attempts, msg);
       }
     }
 

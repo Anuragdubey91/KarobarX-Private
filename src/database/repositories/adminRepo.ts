@@ -1228,6 +1228,59 @@ export async function syncPendingShopRegistrations(): Promise<ShopSyncResult> {
     const effectiveRegById = shop.registered_by_id || effectiveOwnerId || userId;
 
     try {
+      // Prerequisite Step 0: Ensure referenced business exists on Supabase before syncing shop
+      if (shop.business_id) {
+        const { data: cloudBiz, error: bizFetchErr } = await supabase
+          .from('businesses')
+          .select('id, owner_id, deleted_at')
+          .eq('id', shop.business_id)
+          .maybeSingle();
+
+        if (bizFetchErr) {
+          throw new Error(bizFetchErr.message);
+        }
+
+        if (cloudBiz?.deleted_at) {
+          throw new Error('Referenced business has been deleted on cloud; shop sync blocked.');
+        }
+
+        if (!cloudBiz?.id) {
+          const localBiz = await db.getFirstAsync<Record<string, unknown>>(
+            'SELECT * FROM businesses WHERE id = ? AND deleted_at IS NULL',
+            shop.business_id,
+          );
+          if (!localBiz) {
+            throw new Error(
+              'Missing cloud business prerequisite: referenced business must sync before shop.',
+            );
+          }
+
+          const bizPayload: Record<string, unknown> = { ...localBiz };
+          delete bizPayload.sync_status;
+          if (!bizPayload.owner_id && effectiveOwnerId) {
+            bizPayload.owner_id = effectiveOwnerId;
+          }
+
+          const { error: bizUpsertErr } = await supabase
+            .from('businesses')
+            .upsert(bizPayload, { onConflict: 'id' });
+          if (bizUpsertErr) {
+            throw new Error(`Business sync prerequisite failed: ${bizUpsertErr.message}`);
+          }
+
+          await db.runAsync(
+            `UPDATE businesses SET sync_status = 'synced', updated_at = ? WHERE id = ? AND updated_at = ?`,
+            ts,
+            shop.business_id,
+            String(localBiz.updated_at ?? ''),
+          );
+          await db.runAsync(
+            `DELETE FROM sync_outbox WHERE table_name = 'businesses' AND record_id = ?`,
+            shop.business_id,
+          );
+        }
+      }
+
       const { data: existingCloudShop, error: fetchErr } = await supabase
         .from('shops')
         .select('id, account_status')
