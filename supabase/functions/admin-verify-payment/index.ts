@@ -18,9 +18,10 @@ Deno.serve(async (req: Request) => {
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL');
     const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY');
+    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
     const authHeader = req.headers.get('Authorization');
 
-    if (!supabaseUrl || !supabaseAnonKey || !authHeader) {
+    if (!supabaseUrl || !supabaseAnonKey || !serviceRoleKey || !authHeader) {
       return new Response(
         JSON.stringify({ error: 'Unauthorized or Supabase environment missing.' }),
         { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
@@ -39,14 +40,21 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // Server-side rate limit check per authenticated actor
-    const { data: rl } = await userClient.rpc('check_and_consume_rate_limit', {
+    // Server-side rate limit check via trusted service_role client
+    const serviceClient = createClient(supabaseUrl, serviceRoleKey);
+    const { data: rl, error: rlErr } = await serviceClient.rpc('check_and_consume_rate_limit', {
       p_action: 'license_activation',
       p_subject: userData.user.id,
       p_max_attempts: 15,
       p_window_seconds: 300,
       p_block_seconds: 60,
     });
+    if (rlErr) {
+      return new Response(JSON.stringify({ error: 'Rate limit service temporarily unavailable.' }), {
+        status: 503,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
     if (rl && rl.allowed === false) {
       return new Response(
         JSON.stringify({

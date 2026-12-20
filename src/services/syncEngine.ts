@@ -1,4 +1,5 @@
 import * as Network from 'expo-network';
+import { syncPendingPaymentOrders } from '@/database/repositories/adminRepo';
 import { withDbTransaction } from '@/database/sqlite';
 import {
   getDueOutboxItems,
@@ -151,9 +152,24 @@ async function runSyncInternal(businessId: string, forceRetry: boolean): Promise
           continue;
         }
 
-        let { error: upsertErr } = await supabase
-          .from(item.table_name)
-          .upsert(payload, { onConflict: 'id' });
+        // Safe partial UPDATE when editing/soft-deleting remotely synced staff without modifying pin_hash
+        let upsertErr: { code?: string; message: string } | null = null;
+        if (item.table_name === 'staff_members' && !('pin_hash' in payload)) {
+          const updatePayload = { ...payload };
+          delete updatePayload.id;
+          delete updatePayload.business_id;
+          const res = await supabase
+            .from('staff_members')
+            .update(updatePayload)
+            .eq('id', item.record_id)
+            .eq('business_id', businessId);
+          upsertErr = res.error;
+        } else {
+          const res = await supabase
+            .from(item.table_name)
+            .upsert(payload, { onConflict: 'id' });
+          upsertErr = res.error;
+        }
 
         // Compatibility fallback if remote Supabase notifications table hasn't added event_key/read_at yet
         if (
@@ -216,9 +232,13 @@ async function runSyncInternal(businessId: string, forceRetry: boolean): Promise
 
     for (const table of TABLE_SYNC_ORDER) {
       const filterCol = table === 'businesses' ? 'id' : 'business_id';
+      const selectCols =
+        table === 'staff_members'
+          ? 'id, business_id, name, phone, email, role, permissions_json, is_active, created_at, updated_at, deleted_at'
+          : '*';
       const { data: rows, error: pullErr } = await supabase
         .from(table)
-        .select('*')
+        .select(selectCols)
         .eq(filterCol, businessId)
         .gt('updated_at', lastSyncedAt)
         .order('updated_at', { ascending: true })
@@ -232,7 +252,7 @@ async function runSyncInternal(businessId: string, forceRetry: boolean): Promise
           schemaCols.map((c) => c.name).filter((n) => /^[a-z_][a-z0-9_]*$/.test(n)),
         );
 
-        for (const remote of rows as Record<string, unknown>[]) {
+        for (const remote of rows as unknown as Record<string, unknown>[]) {
           // Enforce tenant boundary locally even if remote payload were tampered
           const rowScopeId = String(remote[filterCol] ?? '');
           if (rowScopeId !== businessId) continue;
@@ -245,19 +265,32 @@ async function runSyncInternal(businessId: string, forceRetry: boolean): Promise
                 updated_at: string;
                 sync_status: string;
                 is_read: number;
+                pin_hash?: string;
               }>(
                 'SELECT id, updated_at, sync_status, is_read FROM notifications WHERE id = ?',
                 id,
               )
-              : await txn.getFirstAsync<{
-                id: string;
-                updated_at: string;
-                sync_status: string;
-                is_read?: number;
-              }>(
-                `SELECT id, updated_at, sync_status FROM ${table} WHERE id = ?`,
-                id,
-              );
+              : table === 'staff_members'
+                ? await txn.getFirstAsync<{
+                  id: string;
+                  updated_at: string;
+                  sync_status: string;
+                  pin_hash: string;
+                  is_read?: number;
+                }>(
+                  'SELECT id, updated_at, sync_status, pin_hash FROM staff_members WHERE id = ?',
+                  id,
+                )
+                : await txn.getFirstAsync<{
+                  id: string;
+                  updated_at: string;
+                  sync_status: string;
+                  is_read?: number;
+                  pin_hash?: string;
+                }>(
+                  `SELECT id, updated_at, sync_status FROM ${table} WHERE id = ?`,
+                  id,
+                );
 
           const remoteUpdated = String(remote.updated_at ?? '');
           if (localRow) {
@@ -299,6 +332,10 @@ async function runSyncInternal(businessId: string, forceRetry: boolean): Promise
           }
 
           const sanitized: Record<string, unknown> = { ...remote, sync_status: 'synced' };
+          if (table === 'staff_members') {
+            const existingPin = (localRow as { pin_hash?: string } | null)?.pin_hash;
+            sanitized.pin_hash = existingPin || '__PIN_SET_REMOTELY__';
+          }
           // Convert booleans to SQLite 0/1 integers where needed
           for (const boolCol of [
             'gst_enabled',
@@ -331,6 +368,7 @@ async function runSyncInternal(businessId: string, forceRetry: boolean): Promise
     }
 
     await setSyncMeta(lastSyncKey, syncTimestamp);
+    await syncPendingPaymentOrders().catch(() => undefined);
     const pending = await getPendingOutboxCount(businessId);
     const failed = await getFailedOutboxCount(businessId);
 

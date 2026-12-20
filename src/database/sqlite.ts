@@ -3,12 +3,120 @@ import { Platform } from 'react-native';
 import { SQLITE_MIGRATIONS } from '@/database/migrations';
 
 const DB_NAME = 'karobarx_v1.db';
+const WEB_SINGLETON_KEY = Symbol.for('karobarx.sqlite.webSingleton');
+const OPFS_RETRY_DELAYS_MS = [150, 300, 500, 800];
+
+export class OpfsMultiTabLockError extends Error {
+  readonly isOpfsMultiTabLock = true;
+  readonly isAuthCallback: boolean;
+
+  constructor(isAuthCallback = false) {
+    super(
+      isAuthCallback
+        ? 'Email verification succeeded and your session is saved, but KarobarX is open in another browser tab holding the local SQLite OPFS lock. Switch to your active KarobarX tab or close the other tab and tap Retry.'
+        : 'KarobarX is already open in another browser tab holding the local SQLite OPFS file lock. Close the other KarobarX tab and tap Retry.',
+    );
+    this.name = 'OpfsMultiTabLockError';
+    this.isAuthCallback = isAuthCallback;
+  }
+}
+
+export function isOpfsLockError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof OpfsMultiTabLockError) return true;
+  const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
+  return (
+    msg.includes('createSyncAccessHandle') ||
+    msg.includes('NoModificationAllowedError') ||
+    msg.includes('Access Handles cannot be created')
+  );
+}
+
+interface WebSqliteSingletonState {
+  dbInstance: SQLite.SQLiteDatabase | null;
+  initPromise: Promise<SQLite.SQLiteDatabase> | null;
+  unloadBound: boolean;
+}
+
+function getWebSingleton(): WebSqliteSingletonState {
+  const g = globalThis as typeof globalThis & { [WEB_SINGLETON_KEY]?: WebSqliteSingletonState };
+  if (!g[WEB_SINGLETON_KEY]) {
+    g[WEB_SINGLETON_KEY] = { dbInstance: null, initPromise: null, unloadBound: false };
+  }
+  return g[WEB_SINGLETON_KEY];
+}
 
 let dbInstance: SQLite.SQLiteDatabase | null = null;
 let initPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 let writeQueue: Promise<unknown> = Promise.resolve();
 let activeTxnDb: SQLite.SQLiteDatabase | null = null;
 const inFlightTxKeys = new Map<string, Promise<unknown>>();
+
+function hasWebAuthRedirectInUrl(): boolean {
+  if (Platform.OS !== 'web' || typeof window === 'undefined') return false;
+  try {
+    const href = window.location?.href ?? '';
+    return (
+      href.includes('access_token=') ||
+      href.includes('refresh_token=') ||
+      href.includes('code=') ||
+      href.includes('token_hash=') ||
+      href.includes('type=signup') ||
+      href.includes('type=recovery')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function openDatabaseWithWebOpfsRetry(): Promise<SQLite.SQLiteDatabase> {
+  if (Platform.OS !== 'web') {
+    return SQLite.openDatabaseAsync(DB_NAME);
+  }
+
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= OPFS_RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      return await SQLite.openDatabaseAsync(DB_NAME);
+    } catch (err) {
+      lastError = err;
+      if (!isOpfsLockError(err) || attempt === OPFS_RETRY_DELAYS_MS.length) {
+        break;
+      }
+      await sleepMs(OPFS_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+
+  if (isOpfsLockError(lastError)) {
+    throw new OpfsMultiTabLockError(hasWebAuthRedirectInUrl());
+  }
+  throw lastError;
+}
+
+function bindWebUnloadCleanup(): void {
+  if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+  const singleton = getWebSingleton();
+  if (singleton.unloadBound || typeof window.addEventListener !== 'function') return;
+  singleton.unloadBound = true;
+
+  const releaseDbOnLeave = () => {
+    const current = singleton.dbInstance ?? dbInstance;
+    singleton.dbInstance = null;
+    singleton.initPromise = null;
+    dbInstance = null;
+    initPromise = null;
+    if (current && typeof current.closeAsync === 'function') {
+      current.closeAsync().catch(() => undefined);
+    }
+  };
+
+  window.addEventListener('pagehide', releaseDbOnLeave);
+  window.addEventListener('beforeunload', releaseDbOnLeave);
+}
 
 /**
  * Executes an async database task inside a platform-compatible transaction:
@@ -60,12 +168,33 @@ async function runPlatformTransaction<T>(
   return result;
 }
 
+export function isDatabaseInitialized(): boolean {
+  if (dbInstance) return true;
+  if (Platform.OS === 'web') {
+    return Boolean(getWebSingleton().dbInstance);
+  }
+  return false;
+}
+
 export async function getDatabase(): Promise<SQLite.SQLiteDatabase> {
   if (dbInstance) return dbInstance;
+  if (Platform.OS === 'web') {
+    const webSingleton = getWebSingleton();
+    if (webSingleton.dbInstance) {
+      dbInstance = webSingleton.dbInstance;
+      return dbInstance;
+    }
+    if (webSingleton.initPromise) {
+      initPromise = webSingleton.initPromise;
+      return initPromise;
+    }
+  }
   if (initPromise) return initPromise;
 
-  initPromise = (async () => {
-    const db = await SQLite.openDatabaseAsync(DB_NAME);
+  bindWebUnloadCleanup();
+
+  const pending = (async () => {
+    const db = await openDatabaseWithWebOpfsRetry();
     const walPragma = Platform.OS === 'web' ? '' : 'PRAGMA journal_mode = WAL;';
     await db.execAsync(`
       ${walPragma}
@@ -105,13 +234,24 @@ export async function getDatabase(): Promise<SQLite.SQLiteDatabase> {
     }
 
     dbInstance = db;
+    if (Platform.OS === 'web') {
+      getWebSingleton().dbInstance = db;
+    }
     return db;
   })().catch((err) => {
     initPromise = null;
+    if (Platform.OS === 'web') {
+      getWebSingleton().initPromise = null;
+    }
     throw err;
   });
 
-  return initPromise;
+  initPromise = pending;
+  if (Platform.OS === 'web') {
+    getWebSingleton().initPromise = pending;
+  }
+
+  return pending;
 }
 
 export interface DbTransactionOptions {
@@ -156,6 +296,9 @@ export async function withDbTransaction<T>(
 export function __setTestDatabase(db: SQLite.SQLiteDatabase | null): void {
   dbInstance = db;
   initPromise = db ? Promise.resolve(db) : null;
+  const webSingleton = getWebSingleton();
+  webSingleton.dbInstance = db;
+  webSingleton.initPromise = db ? Promise.resolve(db) : null;
   writeQueue = Promise.resolve();
   activeTxnDb = null;
   inFlightTxKeys.clear();

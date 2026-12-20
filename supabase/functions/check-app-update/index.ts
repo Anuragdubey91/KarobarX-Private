@@ -18,22 +18,30 @@ Deno.serve(async (req: Request) => {
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL');
     const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY');
-    if (!supabaseUrl || !supabaseAnonKey) {
+    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+    if (!supabaseUrl || !supabaseAnonKey || !serviceRoleKey) {
       return new Response(JSON.stringify({ error: 'Service temporarily unavailable.' }), {
         status: 503,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
 
+    const serviceClient = createClient(supabaseUrl, serviceRoleKey);
     const client = createClient(supabaseUrl, supabaseAnonKey);
     const callerIp = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
-    const { data: rl } = await client.rpc('check_and_consume_rate_limit', {
+    const { data: rl, error: rlErr } = await serviceClient.rpc('check_and_consume_rate_limit', {
       p_action: 'app_update_check',
       p_subject: callerIp,
       p_max_attempts: 60,
       p_window_seconds: 600,
       p_block_seconds: 60,
     });
+    if (rlErr) {
+      return new Response(JSON.stringify({ error: 'Rate limit service temporarily unavailable.' }), {
+        status: 503,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
     if (rl && rl.allowed === false) {
       return new Response(
         JSON.stringify({ error: 'Too many update checks. Please retry shortly.' }),

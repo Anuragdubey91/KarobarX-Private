@@ -903,4 +903,24 @@ export const SQLITE_MIGRATIONS: SqliteMigration[] = [
       CREATE INDEX IF NOT EXISTS idx_security_events_created ON security_events(created_at DESC);
     `,
   },
+  {
+    version: 10,
+    name: 'payment_order_sync_validation_state',
+    sql: `
+      ALTER TABLE payment_orders ADD COLUMN sync_validation_status TEXT NOT NULL DEFAULT 'validated';
+      ALTER TABLE payment_orders ADD COLUMN server_expected_amount REAL;
+      ALTER TABLE payment_orders ADD COLUMN price_change_note TEXT;
+      ALTER TABLE payment_orders ADD COLUMN sync_status TEXT NOT NULL DEFAULT 'pending';
+    `,
+  },
+  {
+    version: 11,
+    name: 'shop_registration_sync_tracking',
+    sql: `
+      ALTER TABLE shops ADD COLUMN sync_status TEXT NOT NULL DEFAULT 'pending';
+      ALTER TABLE shops ADD COLUMN sync_error TEXT;
+      ALTER TABLE shop_registrations ADD COLUMN sync_status TEXT NOT NULL DEFAULT 'pending';
+      ALTER TABLE shop_registrations ADD COLUMN sync_error TEXT;
+    `,
+  },
 ];

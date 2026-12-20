@@ -10,6 +10,7 @@ import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView
 import { Screen } from '@/components/ui/Screen';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
+  confirmPaymentOrderPriceChange,
   createPaymentOrder,
   createSupportTicket,
   getCurrentActiveAppRelease,
@@ -17,8 +18,10 @@ import {
   listPricingPlans,
   listShopsWithLicenseStatus,
   listSupportTickets,
+  refreshPricingPlansFromSupabase,
   submitPaymentOrderProof,
   submitShopRegistration,
+  syncPendingPaymentOrders,
 } from '@/database/repositories/adminRepo';
 import { formatMoney } from '@/features/finance/money';
 import { useAppTheme } from '@/hooks/useAppTheme';
@@ -92,6 +95,7 @@ export default function ShopSubscriptionAndUpdatesScreen() {
       category: business.category,
       address: business.address,
       gstin: business.gstin,
+      registeredById: user?.id ?? business.owner_id,
       registeredByRole: 'self',
       registeredByName: 'Self Registration',
     });
@@ -99,6 +103,8 @@ export default function ShopSubscriptionAndUpdatesScreen() {
   }, [business, user]);
 
   const loadData = useCallback(async () => {
+    await refreshPricingPlansFromSupabase().catch(() => undefined);
+    await syncPendingPaymentOrders().catch(() => undefined);
     const [planList, resolved] = await Promise.all([listPricingPlans(), resolveShopAndLicense()]);
     setPlans(planList);
     setShop(resolved.shop);
@@ -109,14 +115,21 @@ export default function ShopSubscriptionAndUpdatesScreen() {
         getShopFullDetail(resolved.shop.id),
         listSupportTickets(resolved.shop.id),
       ]);
-      setOrders(detail?.orders ?? []);
+      const nextOrders = detail?.orders ?? [];
+      setOrders(nextOrders);
       setTickets(tList);
+      setActiveOrder((prev) =>
+        prev ? nextOrders.find((o) => o.id === prev.id) ?? prev : null,
+      );
     }
   }, [resolveShopAndLicense]);
 
   useEffect(() => {
     let active = true;
-    Promise.all([listPricingPlans(), resolveShopAndLicense()]).then(async ([planList, resolved]) => {
+    (async () => {
+      await refreshPricingPlansFromSupabase().catch(() => undefined);
+      await syncPendingPaymentOrders().catch(() => undefined);
+      const [planList, resolved] = await Promise.all([listPricingPlans(), resolveShopAndLicense()]);
       if (!active) return;
       setPlans(planList);
       setShop(resolved.shop);
@@ -130,7 +143,7 @@ export default function ShopSubscriptionAndUpdatesScreen() {
         setOrders(detail?.orders ?? []);
         setTickets(tList);
       }
-    });
+    })();
     return () => {
       active = false;
     };
@@ -139,7 +152,13 @@ export default function ShopSubscriptionAndUpdatesScreen() {
   const entitlement = useMemo(() => evaluateShopEntitlement(shop, latestLic), [latestLic, shop]);
 
   const upiUri = useMemo(() => {
-    if (!activeOrder) return '';
+    if (
+      !activeOrder ||
+      activeOrder.sync_validation_status === 'awaiting_server_validation' ||
+      activeOrder.sync_validation_status === 'price_mismatch_confirmation_required'
+    ) {
+      return '';
+    }
     return `upi://pay?pa=${encodeURIComponent(activeOrder.merchant_upi_id)}&pn=${encodeURIComponent('KarobarX Official')}&am=${activeOrder.expected_amount.toFixed(2)}&cu=INR&tn=${encodeURIComponent(activeOrder.order_id)}`;
   }, [activeOrder]);
 
@@ -162,9 +181,33 @@ export default function ShopSubscriptionAndUpdatesScreen() {
       setUtrInput('');
       setPayerDetails('');
       await loadData();
-      showToast('info', `Order ${ord.order_id} created. Pay ₹${ord.expected_amount} and submit UTR.`);
+      showToast(
+        ord.sync_validation_status === 'awaiting_server_validation' ? 'warning' : 'info',
+        ord.sync_validation_status === 'awaiting_server_validation'
+          ? `Order ${ord.order_id} created offline (awaiting server pricing check). Reconnect before submitting payment.`
+          : `Order ${ord.order_id} created. Pay ₹${ord.expected_amount} and submit UTR.`,
+      );
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Unable to create order');
+    }
+  };
+
+  const handleConfirmPriceChange = async (order: PaymentOrderRecord) => {
+    const newPrice = Number(order.server_expected_amount ?? order.expected_amount);
+    try {
+      const updated = await confirmPaymentOrderPriceChange({
+        paymentOrderId: order.id,
+        confirmedAmount: newPrice,
+      });
+      await syncPendingPaymentOrders().catch(() => undefined);
+      setActiveOrder(updated);
+      if (!updated.utr_number) {
+        setAmountInput(String(updated.expected_amount));
+      }
+      await loadData();
+      showToast('success', `Confirmed updated amount ${formatMoney(updated.expected_amount, 'INR')}.`);
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Unable to confirm price change');
     }
   };
 
@@ -295,30 +338,81 @@ export default function ShopSubscriptionAndUpdatesScreen() {
         {activeOrder ? (
           <Card style={{ marginBottom: Spacing.md, borderColor: colors.primary }}>
             <Text style={[Typography.h3, { color: colors.textPrimary }]}>
-              Pay Order {activeOrder.order_id}
-            </Text>
-            <Text style={{ fontSize: 12, color: colors.textSecondary, marginTop: 4 }}>
-              Plan: {activeOrder.plan_name} • Exact Amount: {formatMoney(activeOrder.expected_amount, 'INR')} • UPI: {activeOrder.merchant_upi_id}
+              Order {activeOrder.order_id}
             </Text>
 
-            {qrMatrix ? (
-              <View style={[styles.qrWrap, { backgroundColor: '#FFFFFF', borderColor: colors.border }]}>
-                <Svg width={150} height={150} viewBox={`0 0 ${qrMatrix.size} ${qrMatrix.size}`}>
-                  {qrMatrix.modules.map((dark, idx) =>
-                    dark ? (
-                      <Rect
-                        key={idx}
-                        x={idx % qrMatrix.size}
-                        y={Math.floor(idx / qrMatrix.size)}
-                        width={1}
-                        height={1}
-                        fill="#0F172A"
-                      />
-                    ) : null,
-                  )}
-                </Svg>
+            {activeOrder.sync_validation_status === 'awaiting_server_validation' ? (
+              <View
+                style={{
+                  marginTop: 8,
+                  marginBottom: 8,
+                  padding: 10,
+                  borderRadius: Radii.sm,
+                  backgroundColor: colors.surfaceMuted,
+                  borderWidth: 1,
+                  borderColor: colors.warning,
+                  gap: 8,
+                }}
+              >
+                <Text style={{ fontSize: 12, fontWeight: '700', color: colors.warning }}>
+                  Created Offline — Awaiting Server Pricing Validation
+                </Text>
+                <Text style={{ fontSize: 11, color: colors.textSecondary }}>
+                  Plan: {activeOrder.plan_name} (Cached estimate {formatMoney(activeOrder.expected_amount, 'INR')}). Connect to the internet and validate live server pricing before paying or displaying the UPI QR.
+                </Text>
+                <Button title="Validate Price Online" size="sm" onPress={loadData} />
               </View>
-            ) : null}
+            ) : activeOrder.sync_validation_status === 'price_mismatch_confirmation_required' ? (
+              <View
+                style={{
+                  marginTop: 8,
+                  marginBottom: 8,
+                  padding: 10,
+                  borderRadius: Radii.sm,
+                  backgroundColor: colors.surfaceMuted,
+                  borderWidth: 1,
+                  borderColor: colors.danger,
+                  gap: 8,
+                }}
+              >
+                <Text style={{ fontSize: 12, fontWeight: '700', color: colors.danger }}>
+                  Plan Price Changed — Confirmation Required
+                </Text>
+                <Text style={{ fontSize: 11, color: colors.textSecondary }}>
+                  {activeOrder.price_change_note ||
+                    `Server price changed from ${formatMoney(activeOrder.expected_amount, 'INR')} to ${formatMoney(Number(activeOrder.server_expected_amount ?? activeOrder.expected_amount), 'INR')}. Confirm the new amount before paying.`}
+                </Text>
+                <Button
+                  title={`Confirm Updated Price (${formatMoney(Number(activeOrder.server_expected_amount ?? activeOrder.expected_amount), 'INR')})`}
+                  size="sm"
+                  onPress={() => handleConfirmPriceChange(activeOrder)}
+                />
+              </View>
+            ) : (
+              <>
+                <Text style={{ fontSize: 12, color: colors.textSecondary, marginTop: 4 }}>
+                  Plan: {activeOrder.plan_name} • Exact Amount: {formatMoney(activeOrder.expected_amount, 'INR')} • UPI: {activeOrder.merchant_upi_id}
+                </Text>
+                {qrMatrix ? (
+                  <View style={[styles.qrWrap, { backgroundColor: '#FFFFFF', borderColor: colors.border }]}>
+                    <Svg width={150} height={150} viewBox={`0 0 ${qrMatrix.size} ${qrMatrix.size}`}>
+                      {qrMatrix.modules.map((dark, idx) =>
+                        dark ? (
+                          <Rect
+                            key={idx}
+                            x={idx % qrMatrix.size}
+                            y={Math.floor(idx / qrMatrix.size)}
+                            width={1}
+                            height={1}
+                            fill="#0F172A"
+                          />
+                        ) : null,
+                      )}
+                    </Svg>
+                  </View>
+                ) : null}
+              </>
+            )}
 
             <Input
               label="Submitted Amount (INR) *"
@@ -346,6 +440,10 @@ export default function ShopSubscriptionAndUpdatesScreen() {
                 icon={<CheckCircle2 size={15} color="#FFFFFF" />}
                 onPress={handleSubmitUtr}
                 loading={submittingProof}
+                disabled={
+                  activeOrder.sync_validation_status === 'awaiting_server_validation' ||
+                  activeOrder.sync_validation_status === 'price_mismatch_confirmation_required'
+                }
                 style={{ flex: 1 }}
               />
             </View>
@@ -366,7 +464,15 @@ export default function ShopSubscriptionAndUpdatesScreen() {
                   </Text>
                   <Text style={{ fontSize: 11, color: colors.textMuted }}>
                     UTR: {ord.utr_number ?? 'Not submitted'} • Status: {ord.payment_status.toUpperCase()}
+                    {ord.sync_validation_status === 'awaiting_server_validation'
+                      ? ' • Awaiting Server Validation'
+                      : ord.sync_validation_status === 'price_mismatch_confirmation_required'
+                        ? ' • Price Changed (Confirm Required)'
+                        : ''}
                   </Text>
+                  {ord.price_change_note ? (
+                    <Text style={{ fontSize: 11, color: colors.danger }}>{ord.price_change_note}</Text>
+                  ) : null}
                   {ord.info_request_note ? (
                     <Text style={{ fontSize: 11, color: colors.warning }}>Admin Note: {ord.info_request_note}</Text>
                   ) : null}

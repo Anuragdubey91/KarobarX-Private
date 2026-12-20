@@ -1,5 +1,7 @@
 import * as Linking from 'expo-linking';
-import { withDbTransaction } from '@/database/sqlite';
+import type { EmailOtpType, SupabaseClient } from '@supabase/supabase-js';
+import { Platform } from 'react-native';
+import { isDatabaseInitialized, withDbTransaction } from '@/database/sqlite';
 import {
   getBusinessById,
   getBusinessByOwner,
@@ -18,6 +20,94 @@ import { deleteSecureItem, getSecureItem, setSecureItem } from '@/utils/secureSt
 
 const CACHED_USER_KEY = 'karobarx_cached_user_v1';
 const ACTIVE_BUSINESS_KEY = 'karobarx_active_business_v1';
+const AUTH_BROADCAST_CHANNEL = 'karobarx_web_auth_v1';
+
+let authListenersBound = false;
+let restoreInFlight: Promise<void> | null = null;
+
+function broadcastWebAuthChange(): void {
+  if (Platform.OS !== 'web' || typeof BroadcastChannel === 'undefined') return;
+  try {
+    const bc = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
+    bc.postMessage({ type: 'KAROBARX_AUTH_UPDATED', at: Date.now() });
+    bc.close();
+  } catch {
+    // Ignore BroadcastChannel unavailability in restricted browser contexts
+  }
+}
+
+async function processWebTokenHashIfPresent(supabase: SupabaseClient): Promise<void> {
+  if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+  try {
+    const url = new URL(window.location.href);
+    const tokenHash = url.searchParams.get('token_hash');
+    const type = url.searchParams.get('type') as EmailOtpType | null;
+    if (tokenHash && type) {
+      await supabase.auth.verifyOtp({ token_hash: tokenHash, type });
+      url.searchParams.delete('token_hash');
+      url.searchParams.delete('type');
+      window.history?.replaceState?.({}, '', url.toString());
+    }
+  } catch {
+    // Fall back cleanly to getSession / URL hash detection
+  }
+}
+
+function bindAuthStateListenersOnce(supabase: SupabaseClient | null): void {
+  if (authListenersBound) return;
+  authListenersBound = true;
+
+  if (supabase) {
+    supabase.auth.onAuthStateChange((event, session) => {
+      const store = useAuthStore.getState();
+      if (event === 'SIGNED_OUT') {
+        void (async () => {
+          await clearCachedUser();
+          await deleteSecureItem(ACTIVE_BUSINESS_KEY);
+          usePosStore.getState().resetCart();
+          store.clearSession();
+          broadcastWebAuthChange();
+        })();
+        return;
+      }
+
+      if (
+        session?.user &&
+        (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED')
+      ) {
+        const u = session.user;
+        const summary: AuthUserSummary = {
+          id: u.id,
+          email: u.email ?? '',
+          fullName: String(u.user_metadata?.full_name ?? ''),
+          phone: u.phone ?? null,
+          emailConfirmed: Boolean(u.email_confirmed_at),
+        };
+        void (async () => {
+          await cacheUserLocally(summary);
+          store.setUser(summary, false);
+          if (isDatabaseInitialized()) {
+            await loadBusinessForUser(summary.id);
+          }
+          broadcastWebAuthChange();
+        })();
+      }
+    });
+  }
+
+  if (Platform.OS === 'web' && typeof BroadcastChannel !== 'undefined') {
+    try {
+      const bc = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
+      bc.onmessage = (msg) => {
+        if (msg?.data?.type === 'KAROBARX_AUTH_UPDATED') {
+          void restoreAuthSession();
+        }
+      };
+    } catch {
+      // Ignore unsupported BroadcastChannel
+    }
+  }
+}
 
 export async function setActiveBusinessId(businessId: string): Promise<void> {
   await setSecureItem(ACTIVE_BUSINESS_KEY, businessId);
@@ -44,39 +134,74 @@ async function clearCachedUser(): Promise<void> {
   await deleteSecureItem(CACHED_USER_KEY);
 }
 
-export async function restoreAuthSession(): Promise<void> {
-  const store = useAuthStore.getState();
-
-  try {
-    const supabase = getSupabase();
-    if (supabase) {
-      const { data, error } = await supabase.auth.getSession();
-      if (!error && data.session?.user) {
-        const u = data.session.user;
-        const summary: AuthUserSummary = {
-          id: u.id,
-          email: u.email ?? '',
-          fullName: String(u.user_metadata?.full_name ?? ''),
-          phone: u.phone ?? null,
-          emailConfirmed: Boolean(u.email_confirmed_at),
-        };
-        await cacheUserLocally(summary);
-        store.setUser(summary, false);
-        await loadBusinessForUser(summary.id);
-        store.setInitialized(true);
-        return;
-      }
+export async function restoreAuthSession(options?: {
+  skipBusinessLoad?: boolean;
+}): Promise<void> {
+  if (restoreInFlight) {
+    await restoreInFlight;
+    if (!options?.skipBusinessLoad) {
+      await loadActiveUserBusinessContext();
     }
-
-    // Fallback to offline cached user session if device is offline or in local-only mode
-    const cached = await getCachedUserLocally();
-    if (cached) {
-      store.setUser(cached, true);
-      await loadBusinessForUser(cached.id);
-    }
-  } finally {
-    store.setInitialized(true);
+    return;
   }
+
+  const run = (async () => {
+    const store = useAuthStore.getState();
+
+    try {
+      const supabase = getSupabase();
+      bindAuthStateListenersOnce(supabase);
+
+      if (supabase) {
+        try {
+          await processWebTokenHashIfPresent(supabase);
+          const { data, error } = await supabase.auth.getSession();
+          if (!error && data.session?.user) {
+            const u = data.session.user;
+            const summary: AuthUserSummary = {
+              id: u.id,
+              email: u.email ?? '',
+              fullName: String(u.user_metadata?.full_name ?? ''),
+              phone: u.phone ?? null,
+              emailConfirmed: Boolean(u.email_confirmed_at),
+            };
+            await cacheUserLocally(summary);
+            store.setUser(summary, false);
+            broadcastWebAuthChange();
+            if (!options?.skipBusinessLoad && isDatabaseInitialized()) {
+              await loadBusinessForUser(summary.id);
+            }
+            store.setInitialized(true);
+            return;
+          }
+        } catch {
+          // Offline or temporary session read failure — fall through to cached user if available
+        }
+      }
+
+      // Fallback to offline cached user session if device is offline or in local-only mode
+      const cached = await getCachedUserLocally();
+      if (cached) {
+        store.setUser(cached, true);
+        if (!options?.skipBusinessLoad && isDatabaseInitialized()) {
+          await loadBusinessForUser(cached.id);
+        }
+      }
+    } finally {
+      store.setInitialized(true);
+    }
+  })();
+
+  restoreInFlight = run.finally(() => {
+    restoreInFlight = null;
+  });
+  await restoreInFlight;
+}
+
+export async function loadActiveUserBusinessContext(): Promise<void> {
+  const userId = useAuthStore.getState().user?.id;
+  if (!userId || !isDatabaseInitialized()) return;
+  await loadBusinessForUser(userId);
 }
 
 export async function loadBusinessForUser(userId: string): Promise<void> {
@@ -263,6 +388,7 @@ export async function logoutUser(): Promise<void> {
   await deleteSecureItem(ACTIVE_BUSINESS_KEY);
   usePosStore.getState().resetCart();
   useAuthStore.getState().clearSession();
+  broadcastWebAuthChange();
 }
 
 export async function deleteAccountAndLocalData(): Promise<void> {
@@ -317,4 +443,5 @@ export async function deleteAccountAndLocalData(): Promise<void> {
   await deleteSecureItem(ACTIVE_BUSINESS_KEY);
   usePosStore.getState().resetCart();
   useAuthStore.getState().clearSession();
+  broadcastWebAuthChange();
 }

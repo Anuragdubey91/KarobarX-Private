@@ -1,4 +1,5 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { Platform } from 'react-native';
 import { deleteSecureItem, getSecureItem, setSecureItem } from '@/utils/secureStorage';
 
 const CHUNK_SIZE = 1800;
@@ -94,7 +95,7 @@ export function getSupabase(): SupabaseClient | null {
         storage: ChunkedSecureStoreAdapter,
         autoRefreshToken: true,
         persistSession: true,
-        detectSessionInUrl: false,
+        detectSessionInUrl: Platform.OS === 'web',
       },
     });
   }

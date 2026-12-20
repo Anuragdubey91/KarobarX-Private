@@ -9,10 +9,10 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { LogoMark } from '@/components/ui/LogoMark';
 import { ToastHost } from '@/components/ui/ToastHost';
 import { AppUpdatePromptModal } from '@/components/updates/AppUpdatePromptModal';
-import { getDatabase } from '@/database/sqlite';
+import { getDatabase, isOpfsLockError, OpfsMultiTabLockError } from '@/database/sqlite';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import { useNetworkSync } from '@/hooks/useNetworkSync';
-import { restoreAuthSession } from '@/services/authService';
+import { loadActiveUserBusinessContext, restoreAuthSession } from '@/services/authService';
 import { setupNotificationsAsync } from '@/services/notificationService';
 import { useSettingsStore } from '@/stores/settingsStore';
 
@@ -44,6 +44,8 @@ function AppShell() {
 export default function RootLayout() {
   const [bootReady, setBootReady] = useState(false);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [isOpfsTabLock, setIsOpfsTabLock] = useState(false);
+  const [isAuthRedirectLock, setIsAuthRedirectLock] = useState(false);
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
@@ -51,15 +53,23 @@ export default function RootLayout() {
     (async () => {
       try {
         await useSettingsStore.getState().hydrate();
+        // Process any Supabase email verification / login callback tokens FIRST
+        await restoreAuthSession({ skipBusinessLoad: true });
+        // Open SQLite / OPFS once safely with Web multi-tab/retry protection
         await getDatabase();
-        await restoreAuthSession();
+        await loadActiveUserBusinessContext();
         setupNotificationsAsync().catch(() => undefined);
         if (mounted) {
           setBootError(null);
+          setIsOpfsTabLock(false);
+          setIsAuthRedirectLock(false);
           setBootReady(true);
         }
       } catch (err) {
         if (mounted) {
+          const opfsLocked = isOpfsLockError(err);
+          setIsOpfsTabLock(opfsLocked);
+          setIsAuthRedirectLock(err instanceof OpfsMultiTabLockError && err.isAuthCallback);
           setBootError(err instanceof Error ? err.message : 'Failed to initialize KarobarX');
         }
       } finally {
@@ -75,16 +85,26 @@ export default function RootLayout() {
     return (
       <View style={styles.center}>
         <LogoMark size={52} />
-        <Text style={styles.errTitle}>Unable to start KarobarX</Text>
+        <Text style={styles.errTitle}>
+          {isOpfsTabLock
+            ? isAuthRedirectLock
+              ? 'Email Verified — Switch to Your Open Tab'
+              : 'KarobarX Is Open in Another Tab'
+            : 'Unable to start KarobarX'}
+        </Text>
         <Text style={styles.errMsg}>{bootError}</Text>
         <Pressable
           onPress={() => {
             setBootError(null);
+            setIsOpfsTabLock(false);
+            setIsAuthRedirectLock(false);
             setAttempt((n) => n + 1);
           }}
           style={styles.retryBtn}
         >
-          <Text style={styles.retryText}>Retry</Text>
+          <Text style={styles.retryText}>
+            {isOpfsTabLock ? 'Retry Opening Database' : 'Retry'}
+          </Text>
         </Pressable>
       </View>
     );

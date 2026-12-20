@@ -1,6 +1,6 @@
 import { Link, router } from 'expo-router';
 import { Lock, Mail, Phone, User } from 'lucide-react-native';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
@@ -12,11 +12,15 @@ import { signupSchema } from '@/features/validation/schemas';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import { signUpWithEmail } from '@/services/authService';
 import { isSupabaseConfigured } from '@/services/supabase';
+import { useAuthStore } from '@/stores/authStore';
 import { useToastStore } from '@/stores/toastStore';
 
 export default function SignupScreen() {
   const { colors } = useAppTheme();
   const showToast = useToastStore((s) => s.show);
+  const initialized = useAuthStore((s) => s.initialized);
+  const user = useAuthStore((s) => s.user);
+  const business = useAuthStore((s) => s.business);
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -26,6 +30,12 @@ export default function SignupScreen() {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
   const [verifyMessage, setVerifyMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialized && user?.emailConfirmed) {
+      router.replace(business ? '/(tabs)' : '/business-setup');
+    }
+  }, [business, initialized, user]);
 
   const handleSignup = async () => {
     const parsed = signupSchema.safeParse({ fullName, email, phone, password, confirmPassword });

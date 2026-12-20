@@ -1,6 +1,6 @@
 import { type Href, Link, router } from 'expo-router';
 import { AlertCircle, Eye, EyeOff, Lock, Mail } from 'lucide-react-native';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
@@ -19,12 +19,21 @@ import { useToastStore } from '@/stores/toastStore';
 export default function LoginScreen() {
   const { colors } = useAppTheme();
   const showToast = useToastStore((s) => s.show);
+  const initialized = useAuthStore((s) => s.initialized);
+  const user = useAuthStore((s) => s.user);
+  const business = useAuthStore((s) => s.business);
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [errors, setErrors] = useState<{ email?: string; password?: string }>({});
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (initialized && user?.emailConfirmed) {
+      router.replace(business ? '/(tabs)' : '/business-setup');
+    }
+  }, [business, initialized, user]);
 
   const navigateAfterAuth = () => {
     const biz = useAuthStore.getState().business;

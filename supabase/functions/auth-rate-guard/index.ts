@@ -20,6 +20,8 @@ const ACTION_LIMITS: Record<string, { maxAttempts: number; windowSeconds: number
   utr_submission: { maxAttempts: 6, windowSeconds: 600, blockSeconds: 120 },
 };
 
+const AUTH_REQUIRED_ACTIONS = new Set(['payment_order', 'utr_submission']);
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
@@ -28,7 +30,8 @@ Deno.serve(async (req: Request) => {
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL');
     const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY');
-    if (!supabaseUrl || !supabaseAnonKey) {
+    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+    if (!supabaseUrl || !supabaseAnonKey || !serviceRoleKey) {
       return new Response(JSON.stringify({ error: 'Service temporarily unavailable.' }), {
         status: 503,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
@@ -46,17 +49,36 @@ Deno.serve(async (req: Request) => {
     }
 
     const callerIp = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
-    const rawSubject = typeof body?.subject === 'string' ? body.subject.trim() : callerIp;
-    const subject = `${rawSubject}:${callerIp}`.slice(0, 120);
+    const rawSubject =
+      typeof body?.subject === 'string'
+        ? body.subject.trim().toLowerCase().replace(/[^a-z0-9@._+-]/g, '').slice(0, 64)
+        : '';
 
-    const authHeader = req.headers.get('Authorization');
-    const client = createClient(
-      supabaseUrl,
-      supabaseAnonKey,
-      authHeader ? { global: { headers: { Authorization: authHeader } } } : undefined,
-    );
+    let subject = `${rawSubject || 'anonymous'}:${callerIp}`.slice(0, 120);
 
-    const { data, error } = await client.rpc('check_and_consume_rate_limit', {
+    if (AUTH_REQUIRED_ACTIONS.has(action)) {
+      const authHeader = req.headers.get('Authorization');
+      if (!authHeader) {
+        return new Response(JSON.stringify({ error: 'Authentication required.' }), {
+          status: 401,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+      const userClient = createClient(supabaseUrl, supabaseAnonKey, {
+        global: { headers: { Authorization: authHeader } },
+      });
+      const { data: userData, error: userErr } = await userClient.auth.getUser();
+      if (userErr || !userData?.user) {
+        return new Response(JSON.stringify({ error: 'Invalid or expired session.' }), {
+          status: 401,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+      subject = `${userData.user.id}:${callerIp}`.slice(0, 120);
+    }
+
+    const serviceClient = createClient(supabaseUrl, serviceRoleKey);
+    const { data, error } = await serviceClient.rpc('check_and_consume_rate_limit', {
       p_action: action,
       p_subject: subject,
       p_max_attempts: policy.maxAttempts,
@@ -65,8 +87,8 @@ Deno.serve(async (req: Request) => {
     });
 
     if (error) {
-      return new Response(JSON.stringify({ error: 'Unable to validate request rate limit.' }), {
-        status: 500,
+      return new Response(JSON.stringify({ error: 'Rate limit service temporarily unavailable.' }), {
+        status: 503,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }

@@ -7,6 +7,7 @@ import {
   consumeRateLimitAttempt,
   resetRateLimitBucket,
 } from '@/services/rateLimitService';
+import { getSupabase, isSupabaseConfigured } from '@/services/supabase';
 import { DEFAULT_ROLE_PERMISSIONS, type ActiveStaffOperator } from '@/stores/authStore';
 import type {
   StaffActivityLog,
@@ -15,13 +16,18 @@ import type {
 } from '@/types/database';
 import { generateId, nowIso } from '@/utils/id';
 
-interface RawStaffRow extends Omit<StaffMember, 'is_active'> {
+const SAFE_STAFF_COLUMNS =
+  'id, business_id, name, phone, email, role, permissions_json, is_active, created_at, updated_at, deleted_at, sync_status';
+
+interface RawStaffRow extends Omit<StaffMember, 'is_active' | 'pin_hash'> {
   is_active: number;
+  pin_hash?: string;
 }
 
 function mapStaff(row: RawStaffRow): StaffMember {
   return {
     ...row,
+    pin_hash: '',
     is_active: Boolean(row.is_active),
   };
 }
@@ -56,7 +62,7 @@ export function toActiveStaffOperator(staff: StaffMember): ActiveStaffOperator {
 export async function listStaffMembers(businessId: string): Promise<StaffMember[]> {
   const db = await getDatabase();
   const rows = await db.getAllAsync<RawStaffRow>(
-    'SELECT * FROM staff_members WHERE business_id = ? AND deleted_at IS NULL ORDER BY created_at DESC',
+    `SELECT ${SAFE_STAFF_COLUMNS} FROM staff_members WHERE business_id = ? AND deleted_at IS NULL ORDER BY created_at DESC`,
     businessId,
   );
   return rows.map(mapStaff);
@@ -65,7 +71,7 @@ export async function listStaffMembers(businessId: string): Promise<StaffMember[
 export async function getStaffMemberById(staffId: string): Promise<StaffMember | null> {
   const db = await getDatabase();
   const row = await db.getFirstAsync<RawStaffRow>(
-    'SELECT * FROM staff_members WHERE id = ? AND deleted_at IS NULL',
+    `SELECT ${SAFE_STAFF_COLUMNS} FROM staff_members WHERE id = ? AND deleted_at IS NULL`,
     staffId,
   );
   return row ? mapStaff(row) : null;
@@ -107,6 +113,11 @@ export async function saveStaffMember(input: {
     }
 
     const id = existing?.id ?? input.id ?? generateId();
+    const effectivePinHash = pinHash ?? existing?.pin_hash ?? '';
+    if (!effectivePinHash.trim()) {
+      throw new Error('4 to 6 digit PIN is required for staff members.');
+    }
+
     const staff: StaffMember = {
       id,
       business_id: input.businessId,
@@ -114,9 +125,9 @@ export async function saveStaffMember(input: {
       phone: input.phone?.trim() || null,
       email: input.email?.trim() || null,
       role: input.role,
-      pin_hash: pinHash ?? existing!.pin_hash,
+      pin_hash: effectivePinHash,
       permissions_json: JSON.stringify(input.permissions),
-      is_active: input.isActive ?? existing?.is_active === 1 ? true : input.isActive ?? true,
+      is_active: input.isActive ?? (existing ? existing.is_active === 1 : true),
       created_at: existing?.created_at ?? now,
       updated_at: now,
       deleted_at: null,
@@ -141,12 +152,20 @@ export async function saveStaffMember(input: {
       staff.updated_at,
     );
 
+    const outboxPayload: Record<string, unknown> = {
+      ...staff,
+      sync_status: undefined,
+    };
+    if (!pinHash && effectivePinHash === '__PIN_SET_REMOTELY__') {
+      delete outboxPayload.pin_hash;
+    }
+
     await enqueueOutbox(txn, {
       businessId: input.businessId,
       tableName: 'staff_members',
       recordId: staff.id,
       operation: 'upsert',
-      payload: { ...staff, sync_status: undefined },
+      payload: outboxPayload,
     });
 
     const actId = generateId();
@@ -167,7 +186,7 @@ export async function saveStaffMember(input: {
       now,
     );
 
-    return staff;
+    return { ...staff, pin_hash: '' };
   });
 }
 
@@ -182,13 +201,77 @@ export async function authenticateStaffPin(
   }
   const pinHash = await hashStaffPin(cleanPin, businessId);
   const db = await getDatabase();
-  const row = await db.getFirstAsync<RawStaffRow>(
-    `SELECT * FROM staff_members
+  let row = await db.getFirstAsync<RawStaffRow>(
+    `SELECT ${SAFE_STAFF_COLUMNS} FROM staff_members
      WHERE business_id = ? AND pin_hash = ? AND is_active = 1 AND deleted_at IS NULL
      LIMIT 1`,
     businessId,
     pinHash,
   );
+
+  // Fallback for a synced secondary device where pin_hash is not stored in local SQLite
+  let serverRemainingAttempts: number | null = null;
+  if (!row && isSupabaseConfigured) {
+    const supabase = getSupabase();
+    if (supabase) {
+      let rateLimitErrorMsg: string | null = null;
+      try {
+        const { data, error: rpcErr } = await supabase.rpc('verify_staff_pin', {
+          p_business_id: businessId,
+          p_pin_hash: pinHash,
+        });
+        if (rpcErr?.message) {
+          if (rpcErr.message.includes('Too many invalid staff PIN attempts')) {
+            rateLimitErrorMsg = rpcErr.message;
+          }
+        } else if (data && typeof data === 'object') {
+          const payload = data as {
+            verified?: boolean;
+            rate_limited?: boolean;
+            remaining_attempts?: number;
+            retry_after_seconds?: number;
+            staff?: {
+              id?: string;
+              name?: string;
+              role?: string;
+              permissions_json?: string;
+              is_active?: boolean;
+            } | null;
+          };
+
+          if (payload.rate_limited) {
+            const waitSecs = Math.max(1, Number(payload.retry_after_seconds ?? 120));
+            rateLimitErrorMsg = `Too many invalid staff PIN attempts. Locked for ${waitSecs}s.`;
+          } else if (payload.verified && payload.staff?.id) {
+            const match = payload.staff;
+            row = {
+              id: String(match.id),
+              business_id: businessId,
+              name: String(match.name ?? ''),
+              phone: null,
+              email: null,
+              role: match.role === 'manager' ? 'manager' : 'cashier',
+              permissions_json: String(match.permissions_json ?? '{}'),
+              is_active: match.is_active ? 1 : 0,
+              created_at: nowIso(),
+              updated_at: nowIso(),
+              deleted_at: null,
+              sync_status: 'synced',
+            };
+          } else if (typeof payload.remaining_attempts === 'number') {
+            serverRemainingAttempts = Math.max(0, payload.remaining_attempts);
+          }
+        }
+      } catch {
+        // Ignore network/offline failure and fall through to local SQLite rate-limit & PIN check
+      }
+
+      if (rateLimitErrorMsg) {
+        throw new Error(rateLimitErrorMsg);
+      }
+    }
+  }
+
   if (!row) {
     const rl = await consumeRateLimitAttempt('staff_pin', businessId);
     if (!rl.allowed) {
@@ -196,7 +279,11 @@ export async function authenticateStaffPin(
         `Too many invalid staff PIN attempts. Locked for ${rl.retryAfterSeconds}s.`,
       );
     }
-    throw new Error(`Invalid or inactive staff PIN (${rl.remainingAttempts} attempt(s) left before cooldown).`);
+    const remaining =
+      serverRemainingAttempts !== null
+        ? Math.min(rl.remainingAttempts, serverRemainingAttempts)
+        : rl.remainingAttempts;
+    throw new Error(`Invalid or inactive staff PIN (${remaining} attempt(s) left before cooldown).`);
   }
   await resetRateLimitBucket('staff_pin', businessId);
   const staff = mapStaff(row);
@@ -216,7 +303,7 @@ export async function softDeleteStaffMember(businessId: string, staffId: string)
   const now = nowIso();
   await withDbTransaction(async (txn) => {
     const existing = await txn.getFirstAsync<RawStaffRow>(
-      'SELECT * FROM staff_members WHERE id = ? AND business_id = ?',
+      `SELECT ${SAFE_STAFF_COLUMNS}, pin_hash FROM staff_members WHERE id = ? AND business_id = ?`,
       staffId,
       businessId,
     );
@@ -228,18 +315,24 @@ export async function softDeleteStaffMember(businessId: string, staffId: string)
       now,
       staffId,
     );
+    const deletePayload: Record<string, unknown> = {
+      ...mapStaff(existing),
+      is_active: false,
+      deleted_at: now,
+      updated_at: now,
+      sync_status: undefined,
+    };
+    if (existing.pin_hash && existing.pin_hash !== '__PIN_SET_REMOTELY__') {
+      deletePayload.pin_hash = existing.pin_hash;
+    } else {
+      delete deletePayload.pin_hash;
+    }
     await enqueueOutbox(txn, {
       businessId,
       tableName: 'staff_members',
       recordId: staffId,
       operation: 'upsert',
-      payload: {
-        ...mapStaff(existing),
-        is_active: false,
-        deleted_at: now,
-        updated_at: now,
-        sync_status: undefined,
-      },
+      payload: deletePayload,
     });
   });
 }

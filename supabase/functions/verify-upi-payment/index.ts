@@ -49,6 +49,7 @@ Deno.serve(async (req) => {
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
     const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY') ?? '';
+    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
     const webhookSecret = Deno.env.get('UPI_GATEWAY_WEBHOOK_SECRET') ?? '';
     const gatewayStatusUrl = Deno.env.get('MERCHANT_UPI_STATUS_API_URL') ?? '';
     const gatewayApiKey = Deno.env.get('MERCHANT_UPI_API_KEY') ?? '';
@@ -103,13 +104,27 @@ Deno.serve(async (req) => {
       });
     }
 
-    const { data: rl } = await supabase.rpc('check_and_consume_rate_limit', {
+    if (!serviceRoleKey) {
+      return new Response(JSON.stringify({ error: 'Service temporarily unavailable' }), {
+        status: 503,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+
+    const serviceClient = createClient(supabaseUrl, serviceRoleKey);
+    const { data: rl, error: rlErr } = await serviceClient.rpc('check_and_consume_rate_limit', {
       p_action: 'upi_verify',
       p_subject: userData.user.id,
       p_max_attempts: 20,
       p_window_seconds: 300,
       p_block_seconds: 60,
     });
+    if (rlErr) {
+      return new Response(JSON.stringify({ error: 'Rate limit service temporarily unavailable.' }), {
+        status: 503,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
     if (rl && rl.allowed === false) {
       return new Response(
         JSON.stringify({ error: `Rate limit exceeded. Retry after ${rl.retry_after_seconds ?? 60}s.` }),

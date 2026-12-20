@@ -742,6 +742,12 @@ export interface LicenseRecord {
   updated_at: string;
 }
 
+export type PaymentOrderSyncValidationStatus =
+  | 'validated'
+  | 'awaiting_server_validation'
+  | 'price_mismatch_confirmation_required'
+  | 'synced';
+
 export interface PaymentOrderRecord {
   id: string;
   order_id: string;
@@ -767,6 +773,10 @@ export interface PaymentOrderRecord {
   verified_at: string | null;
   rejection_reason: string | null;
   info_request_note: string | null;
+  sync_validation_status?: PaymentOrderSyncValidationStatus;
+  server_expected_amount?: number | null;
+  price_change_note?: string | null;
+  sync_status?: SyncStatus;
   created_at: string;
   updated_at: string;
 }
