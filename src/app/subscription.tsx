@@ -1,0 +1,537 @@
+import { router } from 'expo-router';
+import { CheckCircle2, Clock, DownloadCloud, LifeBuoy, RefreshCw, ShieldCheck } from 'lucide-react-native';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import Svg, { Rect } from 'react-native-svg';
+import { Badge, Card } from '@/components/ui/Card';
+import { Button } from '@/components/ui/Button';
+import { Input } from '@/components/ui/Input';
+import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
+import { Screen } from '@/components/ui/Screen';
+import { Radii, Spacing, Typography } from '@/constants/theme';
+import {
+  createPaymentOrder,
+  createSupportTicket,
+  getCurrentActiveAppRelease,
+  getShopFullDetail,
+  listPricingPlans,
+  listShopsWithLicenseStatus,
+  listSupportTickets,
+  submitPaymentOrderProof,
+  submitShopRegistration,
+} from '@/database/repositories/adminRepo';
+import { formatMoney } from '@/features/finance/money';
+import { useAppTheme } from '@/hooks/useAppTheme';
+import {
+  applyCompatibleOtaUpdate,
+  downloadAndInstallAndroidApk,
+  evaluateReleaseAgainstInstalled,
+  fetchPublishedReleaseManifest,
+  getInstalledAppMetadata,
+  type UpdateEvaluationResult,
+} from '@/services/appUpdateService';
+import { evaluateShopEntitlement } from '@/services/licensingService';
+import { buildUpiQrMatrix } from '@/services/upiService';
+import { useAuthStore } from '@/stores/authStore';
+import { useToastStore } from '@/stores/toastStore';
+import type {
+  PaymentOrderRecord,
+  PricingPlanRecord,
+  ShopRecord,
+  SupportTicketRecord,
+} from '@/types/database';
+
+const PLATFORM_MERCHANT_UPI_FALLBACK = 'karobarx.official@upi';
+
+export default function ShopSubscriptionAndUpdatesScreen() {
+  const { colors } = useAppTheme();
+  const showToast = useToastStore((s) => s.show);
+  const business = useAuthStore((s) => s.business);
+  const user = useAuthStore((s) => s.user);
+  const installedMeta = getInstalledAppMetadata();
+
+  const [shop, setShop] = useState<ShopRecord | null>(null);
+  const [plans, setPlans] = useState<PricingPlanRecord[]>([]);
+  const [orders, setOrders] = useState<PaymentOrderRecord[]>([]);
+  const [tickets, setTickets] = useState<SupportTicketRecord[]>([]);
+  const [latestLic, setLatestLic] = useState<Awaited<ReturnType<typeof listShopsWithLicenseStatus>>[number]['latestLicense']>(null);
+
+  const [activeOrder, setActiveOrder] = useState<PaymentOrderRecord | null>(null);
+  const [utrInput, setUtrInput] = useState('');
+  const [amountInput, setAmountInput] = useState('');
+  const [payerDetails, setPayerDetails] = useState('');
+  const [submittingProof, setSubmittingProof] = useState(false);
+
+  const [supportCategory, setSupportCategory] = useState('Billing / Payment');
+  const [supportMsg, setSupportMsg] = useState('');
+  const [sendingSupport, setSendingSupport] = useState(false);
+
+  const [updateEval, setUpdateEval] = useState<UpdateEvaluationResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+
+  const resolveShopAndLicense = useCallback(async () => {
+    const allShops = await listShopsWithLicenseStatus();
+    const matched = allShops.find(
+      (s) =>
+        (business && s.shop.business_id === business.id) ||
+        (business && s.shop.phone === business.phone) ||
+        (user && s.shop.owner_user_id === user.id),
+    );
+    if (matched) {
+      return { shop: matched.shop, latestLicense: matched.latestLicense };
+    }
+
+    if (!business) return { shop: null, latestLicense: null };
+    const created = await submitShopRegistration({
+      businessId: business.id,
+      ownerUserId: user?.id ?? business.owner_id,
+      shopName: business.name,
+      ownerName: business.owner_name,
+      phone: business.phone || '0000000000',
+      email: business.email || user?.email || null,
+      category: business.category,
+      address: business.address,
+      gstin: business.gstin,
+      registeredByRole: 'self',
+      registeredByName: 'Self Registration',
+    });
+    return { shop: created.shop, latestLicense: null };
+  }, [business, user]);
+
+  const loadData = useCallback(async () => {
+    const [planList, resolved] = await Promise.all([listPricingPlans(), resolveShopAndLicense()]);
+    setPlans(planList);
+    setShop(resolved.shop);
+    setLatestLic(resolved.latestLicense);
+
+    if (resolved.shop) {
+      const [detail, tList] = await Promise.all([
+        getShopFullDetail(resolved.shop.id),
+        listSupportTickets(resolved.shop.id),
+      ]);
+      setOrders(detail?.orders ?? []);
+      setTickets(tList);
+    }
+  }, [resolveShopAndLicense]);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([listPricingPlans(), resolveShopAndLicense()]).then(async ([planList, resolved]) => {
+      if (!active) return;
+      setPlans(planList);
+      setShop(resolved.shop);
+      setLatestLic(resolved.latestLicense);
+      if (resolved.shop) {
+        const [detail, tList] = await Promise.all([
+          getShopFullDetail(resolved.shop.id),
+          listSupportTickets(resolved.shop.id),
+        ]);
+        if (!active) return;
+        setOrders(detail?.orders ?? []);
+        setTickets(tList);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [resolveShopAndLicense]);
+
+  const entitlement = useMemo(() => evaluateShopEntitlement(shop, latestLic), [latestLic, shop]);
+
+  const upiUri = useMemo(() => {
+    if (!activeOrder) return '';
+    return `upi://pay?pa=${encodeURIComponent(activeOrder.merchant_upi_id)}&pn=${encodeURIComponent('KarobarX Official')}&am=${activeOrder.expected_amount.toFixed(2)}&cu=INR&tn=${encodeURIComponent(activeOrder.order_id)}`;
+  }, [activeOrder]);
+
+  const qrMatrix = useMemo(() => (upiUri ? buildUpiQrMatrix(upiUri) : null), [upiUri]);
+
+  const handleSelectPlan = async (plan: PricingPlanRecord) => {
+    if (!shop) {
+      showToast('error', 'Complete shop setup first.');
+      return;
+    }
+    try {
+      const ord = await createPaymentOrder({
+        shopId: shop.id,
+        planId: plan.id,
+        merchantUpiId: PLATFORM_MERCHANT_UPI_FALLBACK,
+        isRenewal: Boolean(latestLic),
+      });
+      setActiveOrder(ord);
+      setAmountInput(String(ord.expected_amount));
+      setUtrInput('');
+      setPayerDetails('');
+      await loadData();
+      showToast('info', `Order ${ord.order_id} created. Pay ₹${ord.expected_amount} and submit UTR.`);
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Unable to create order');
+    }
+  };
+
+  const handleSubmitUtr = async () => {
+    if (!activeOrder) return;
+    const now = new Date();
+    setSubmittingProof(true);
+    try {
+      await submitPaymentOrderProof({
+        paymentOrderId: activeOrder.id,
+        utrNumber: utrInput,
+        submittedAmount: Number(amountInput),
+        paymentDate: now.toISOString().slice(0, 10),
+        paymentTime: now.toISOString().slice(11, 16),
+        payerDetails,
+      });
+      setActiveOrder(null);
+      await loadData();
+      showToast('success', 'UTR submitted! Status stays Pending Verification until Super Admin verifies bank credit.');
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Submission failed');
+    } finally {
+      setSubmittingProof(false);
+    }
+  };
+
+  const handleCheckUpdates = async () => {
+    setCheckingUpdate(true);
+    try {
+      const rel = await fetchPublishedReleaseManifest(getCurrentActiveAppRelease);
+      const res = evaluateReleaseAgainstInstalled(rel);
+      setUpdateEval(res);
+      if (res.status === 'up_to_date') {
+        showToast('success', `KarobarX v${res.installedVersion} is up to date.`);
+      }
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Update check failed');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleSendSupport = async () => {
+    if (!shop) return;
+    setSendingSupport(true);
+    try {
+      await createSupportTicket({
+        shopId: shop.id,
+        shopName: shop.shop_name,
+        customerName: shop.owner_name,
+        phone: shop.phone,
+        category: supportCategory,
+        message: supportMsg,
+      });
+      setSupportMsg('');
+      await loadData();
+      showToast('success', 'Support request submitted.');
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Could not send request');
+    } finally {
+      setSendingSupport(false);
+    }
+  };
+
+  return (
+    <Screen title="Plan, License & Updates" showBack>
+      <KeyboardAwareScrollView contentContainerStyle={styles.scroll}>
+        {/* Current License & Trial Status */}
+        <Card style={{ marginBottom: Spacing.md }}>
+          <View style={styles.rowBetween}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <ShieldCheck size={20} color={colors.primary} />
+              <Text style={[Typography.h3, { color: colors.textPrimary }]}>
+                {shop?.shop_name || business?.name || 'Your Shop'}
+              </Text>
+            </View>
+            <Badge
+              label={entitlement.effectiveStatus.toUpperCase()}
+              tone={
+                entitlement.effectiveStatus === 'active' || entitlement.effectiveStatus === 'trial'
+                  ? 'success'
+                  : entitlement.effectiveStatus === 'expiring_soon'
+                    ? 'warning'
+                    : 'danger'
+              }
+            />
+          </View>
+          <Text style={{ fontSize: 12, color: colors.textSecondary, marginTop: 6 }}>
+            Shop ID: {shop?.shop_code ?? 'Syncing'} • Remaining Validity: {entitlement.remainingDays} day(s)
+          </Text>
+          <Text style={{ fontSize: 12, color: colors.textPrimary, marginTop: 4 }}>
+            {entitlement.statusMessage}
+          </Text>
+          <Text style={{ fontSize: 11, color: colors.textMuted, marginTop: 4 }}>
+            Your billing, inventory, and khata records are always preserved locally and in cloud backups.
+          </Text>
+        </Card>
+
+        {/* Official Private Version Plans */}
+        <Card style={{ marginBottom: Spacing.md }}>
+          <Text style={[Typography.h3, { color: colors.textPrimary, marginBottom: 4 }]}>
+            KarobarX Plans (Private Version)
+          </Text>
+          <Text style={{ fontSize: 12, color: colors.textMuted, marginBottom: 12 }}>
+            Renewing early adds the full plan duration after your current expiry date. Manual UPI verification applies.
+          </Text>
+
+          <View style={styles.planGrid}>
+            {plans.map((plan) => (
+              <View
+                key={plan.id}
+                style={[styles.planCard, { backgroundColor: colors.surfaceMuted, borderColor: colors.border }]}
+              >
+                <Text style={{ fontSize: 13, fontWeight: '700', color: colors.textPrimary }}>{plan.name}</Text>
+                <Text style={[Typography.h2, { color: colors.primary, marginTop: 4 }]}>
+                  {formatMoney(plan.price_inr, 'INR')}
+                </Text>
+                <Text style={{ fontSize: 11, color: colors.textMuted, marginBottom: 8 }}>
+                  {plan.duration_days} Days Validity
+                </Text>
+                <Button title="Select Plan" size="sm" onPress={() => handleSelectPlan(plan)} fullWidth />
+              </View>
+            ))}
+          </View>
+        </Card>
+
+        {/* Active Order UPI Payment & UTR Submission */}
+        {activeOrder ? (
+          <Card style={{ marginBottom: Spacing.md, borderColor: colors.primary }}>
+            <Text style={[Typography.h3, { color: colors.textPrimary }]}>
+              Pay Order {activeOrder.order_id}
+            </Text>
+            <Text style={{ fontSize: 12, color: colors.textSecondary, marginTop: 4 }}>
+              Plan: {activeOrder.plan_name} • Exact Amount: {formatMoney(activeOrder.expected_amount, 'INR')} • UPI: {activeOrder.merchant_upi_id}
+            </Text>
+
+            {qrMatrix ? (
+              <View style={[styles.qrWrap, { backgroundColor: '#FFFFFF', borderColor: colors.border }]}>
+                <Svg width={150} height={150} viewBox={`0 0 ${qrMatrix.size} ${qrMatrix.size}`}>
+                  {qrMatrix.modules.map((dark, idx) =>
+                    dark ? (
+                      <Rect
+                        key={idx}
+                        x={idx % qrMatrix.size}
+                        y={Math.floor(idx / qrMatrix.size)}
+                        width={1}
+                        height={1}
+                        fill="#0F172A"
+                      />
+                    ) : null,
+                  )}
+                </Svg>
+              </View>
+            ) : null}
+
+            <Input
+              label="Submitted Amount (INR) *"
+              value={amountInput}
+              onChangeText={setAmountInput}
+              keyboardType="numeric"
+            />
+            <Input
+              label="UPI UTR / Transaction Ref No. *"
+              placeholder="e.g. 635412890123"
+              value={utrInput}
+              onChangeText={setUtrInput}
+              autoCapitalize="characters"
+            />
+            <Input
+              label="Payer Name / UPI Handle (Optional)"
+              placeholder="e.g. Ramesh Kumar / ramesh@okaxis"
+              value={payerDetails}
+              onChangeText={setPayerDetails}
+            />
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <Button title="Cancel" variant="outline" onPress={() => setActiveOrder(null)} style={{ flex: 1 }} />
+              <Button
+                title="Submit UTR for Review"
+                icon={<CheckCircle2 size={15} color="#FFFFFF" />}
+                onPress={handleSubmitUtr}
+                loading={submittingProof}
+                style={{ flex: 1 }}
+              />
+            </View>
+          </Card>
+        ) : null}
+
+        {/* Recent Payment Orders */}
+        {orders.length > 0 ? (
+          <Card style={{ marginBottom: Spacing.md }}>
+            <Text style={[Typography.h3, { color: colors.textPrimary, marginBottom: 8 }]}>
+              Payment Orders & Status
+            </Text>
+            {orders.map((ord) => (
+              <View key={ord.id} style={[styles.listRow, { borderBottomColor: colors.border }]}>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: colors.textPrimary }}>
+                    {ord.order_id} • {ord.plan_name} ({formatMoney(ord.expected_amount, 'INR')})
+                  </Text>
+                  <Text style={{ fontSize: 11, color: colors.textMuted }}>
+                    UTR: {ord.utr_number ?? 'Not submitted'} • Status: {ord.payment_status.toUpperCase()}
+                  </Text>
+                  {ord.info_request_note ? (
+                    <Text style={{ fontSize: 11, color: colors.warning }}>Admin Note: {ord.info_request_note}</Text>
+                  ) : null}
+                  {ord.rejection_reason ? (
+                    <Text style={{ fontSize: 11, color: colors.danger }}>Reason: {ord.rejection_reason}</Text>
+                  ) : null}
+                </View>
+                {ord.payment_status === 'pending' || ord.payment_status === 'info_requested' ? (
+                  <Button
+                    title="Submit UTR"
+                    size="sm"
+                    variant="outline"
+                    onPress={() => {
+                      setActiveOrder(ord);
+                      setAmountInput(String(ord.expected_amount));
+                      setUtrInput(ord.utr_number ?? '');
+                    }}
+                  />
+                ) : (
+                  <Clock size={16} color={colors.textMuted} />
+                )}
+              </View>
+            ))}
+          </Card>
+        ) : null}
+
+        {/* Centralized App Update Check */}
+        <Card style={{ marginBottom: Spacing.md }}>
+          <View style={styles.rowBetween}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <DownloadCloud size={18} color={colors.primary} />
+              <Text style={[Typography.h3, { color: colors.textPrimary }]}>App Update Check</Text>
+            </View>
+            <Button
+              title="Check Now"
+              size="sm"
+              variant="outline"
+              icon={<RefreshCw size={14} color={colors.textPrimary} />}
+              onPress={handleCheckUpdates}
+              loading={checkingUpdate}
+            />
+          </View>
+          <Text style={{ fontSize: 12, color: colors.textMuted, marginTop: 6 }}>
+            Installed Version: v{installedMeta.version} (Runtime: {installedMeta.runtimeVersion})
+          </Text>
+          {updateEval?.release && updateEval.status !== 'up_to_date' ? (
+            <View style={{ marginTop: 10, gap: 8 }}>
+              <Text style={{ fontSize: 12, fontWeight: '700', color: colors.primary }}>
+                New Release Available: v{updateEval.release.version} ({updateEval.status.toUpperCase()})
+              </Text>
+              <Text style={{ fontSize: 12, color: colors.textSecondary }}>{updateEval.release.release_notes}</Text>
+              <Button
+                title={updateEval.canApplyOta ? 'Apply Compatible OTA Update' : 'Download & Install APK'}
+                onPress={async () => {
+                  try {
+                    if (!updateEval.release) return;
+                    if (updateEval.canApplyOta) {
+                      const out = await applyCompatibleOtaUpdate(updateEval.release);
+                      showToast(out.applied ? 'success' : 'info', out.message);
+                    } else {
+                      const out = await downloadAndInstallAndroidApk(updateEval.release);
+                      showToast('success', out.message);
+                    }
+                  } catch (err) {
+                    showToast('error', err instanceof Error ? err.message : 'Update failed');
+                  }
+                }}
+              />
+            </View>
+          ) : null}
+        </Card>
+
+        {/* Customer Support Request */}
+        <Card style={{ marginBottom: Spacing.xl }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+            <LifeBuoy size={18} color={colors.primary} />
+            <Text style={[Typography.h3, { color: colors.textPrimary }]}>Contact KarobarX Support</Text>
+          </View>
+          <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+            {['Billing / Payment', 'License Activation', 'App Update', 'Technical Issue'].map((cat) => {
+              const active = supportCategory === cat;
+              return (
+                <Pressable
+                  key={cat}
+                  onPress={() => setSupportCategory(cat)}
+                  style={[
+                    styles.catChip,
+                    {
+                      backgroundColor: active ? colors.primarySoft : colors.surfaceMuted,
+                      borderColor: active ? colors.primary : colors.border,
+                    },
+                  ]}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: '600', color: active ? colors.primary : colors.textSecondary }}>
+                    {cat}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          <Input
+            label="Describe Your Request"
+            placeholder="Include Order ID / UTR or issue details..."
+            value={supportMsg}
+            onChangeText={setSupportMsg}
+            multiline
+          />
+          <Button title="Send Support Request" onPress={handleSendSupport} loading={sendingSupport} fullWidth />
+
+          {tickets.map((t) => (
+            <View key={t.id} style={[styles.listRow, { borderBottomColor: colors.border, marginTop: 10 }]}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 12, fontWeight: '700', color: colors.textPrimary }}>
+                  {t.ticket_code} • {t.status.toUpperCase()}
+                </Text>
+                <Text style={{ fontSize: 12, color: colors.textSecondary }}>{t.message}</Text>
+                {t.admin_reply ? (
+                  <Text style={{ fontSize: 11, color: colors.primary, marginTop: 2 }}>Reply: {t.admin_reply}</Text>
+                ) : null}
+              </View>
+            </View>
+          ))}
+        </Card>
+
+        <Button
+          title="Back to Settings"
+          variant="ghost"
+          onPress={() => router.back()}
+        />
+        <ScrollView />
+      </KeyboardAwareScrollView>
+    </Screen>
+  );
+}
+
+const styles = StyleSheet.create({
+  scroll: { padding: Spacing.md, paddingBottom: 36 },
+  rowBetween: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 },
+  planGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
+  planCard: {
+    flexGrow: 1,
+    flexBasis: 150,
+    padding: 12,
+    borderRadius: Radii.md,
+    borderWidth: 1,
+  },
+  qrWrap: {
+    alignSelf: 'center',
+    padding: 10,
+    borderRadius: Radii.md,
+    borderWidth: 1,
+    marginVertical: 12,
+  },
+  listRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    gap: 8,
+  },
+  catChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: Radii.md,
+    borderWidth: 1,
+  },
+});

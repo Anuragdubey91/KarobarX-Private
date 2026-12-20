@@ -1,0 +1,153 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { Stack } from 'expo-router';
+import * as SplashScreen from 'expo-splash-screen';
+import { StatusBar } from 'expo-status-bar';
+import React, { useEffect, useState } from 'react';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { LogoMark } from '@/components/ui/LogoMark';
+import { ToastHost } from '@/components/ui/ToastHost';
+import { AppUpdatePromptModal } from '@/components/updates/AppUpdatePromptModal';
+import { getDatabase } from '@/database/sqlite';
+import { useAppTheme } from '@/hooks/useAppTheme';
+import { useNetworkSync } from '@/hooks/useNetworkSync';
+import { restoreAuthSession } from '@/services/authService';
+import { setupNotificationsAsync } from '@/services/notificationService';
+import { useSettingsStore } from '@/stores/settingsStore';
+
+SplashScreen.preventAutoHideAsync().catch(() => undefined);
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 1000 * 30,
+      retry: 1,
+    },
+  },
+});
+
+function AppShell() {
+  const { isDark } = useAppTheme();
+  useNetworkSync();
+
+  return (
+    <>
+      <StatusBar style={isDark ? 'light' : 'dark'} />
+      <Stack screenOptions={{ headerShown: false, animation: 'slide_from_right' }} />
+      <AppUpdatePromptModal />
+      <ToastHost />
+    </>
+  );
+}
+
+export default function RootLayout() {
+  const [bootReady, setBootReady] = useState(false);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        await useSettingsStore.getState().hydrate();
+        await getDatabase();
+        await restoreAuthSession();
+        setupNotificationsAsync().catch(() => undefined);
+        if (mounted) {
+          setBootError(null);
+          setBootReady(true);
+        }
+      } catch (err) {
+        if (mounted) {
+          setBootError(err instanceof Error ? err.message : 'Failed to initialize KarobarX');
+        }
+      } finally {
+        SplashScreen.hideAsync().catch(() => undefined);
+      }
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, [attempt]);
+
+  if (bootError) {
+    return (
+      <View style={styles.center}>
+        <LogoMark size={52} />
+        <Text style={styles.errTitle}>Unable to start KarobarX</Text>
+        <Text style={styles.errMsg}>{bootError}</Text>
+        <Pressable
+          onPress={() => {
+            setBootError(null);
+            setAttempt((n) => n + 1);
+          }}
+          style={styles.retryBtn}
+        >
+          <Text style={styles.retryText}>Retry</Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  if (!bootReady) {
+    return (
+      <View style={styles.center}>
+        <LogoMark size={56} />
+        <Text style={styles.brand}>KarobarX</Text>
+        <ActivityIndicator size="small" color="#1E40AF" style={{ marginTop: 16 }} />
+      </View>
+    );
+  }
+
+  return (
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <SafeAreaProvider>
+        <QueryClientProvider client={queryClient}>
+          <AppShell />
+        </QueryClientProvider>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
+  );
+}
+
+const styles = StyleSheet.create({
+  center: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#F8FAFC',
+    padding: 24,
+  },
+  brand: {
+    fontSize: 22,
+    fontWeight: '700',
+    color: '#0F172A',
+    marginTop: 12,
+  },
+  errTitle: {
+    fontSize: 18,
+    fontWeight: '700',
+    color: '#0F172A',
+    marginTop: 14,
+  },
+  errMsg: {
+    fontSize: 13,
+    color: '#64748B',
+    textAlign: 'center',
+    marginTop: 6,
+    maxWidth: 340,
+  },
+  retryBtn: {
+    marginTop: 16,
+    backgroundColor: '#1E40AF',
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: 8,
+  },
+  retryText: {
+    color: '#FFFFFF',
+    fontWeight: '600',
+    fontSize: 14,
+  },
+});

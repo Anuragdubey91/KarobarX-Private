@@ -1,0 +1,91 @@
+import { useQueryClient } from '@tanstack/react-query';
+import { router, useLocalSearchParams } from 'expo-router';
+import React, { useEffect, useState } from 'react';
+import { StyleSheet } from 'react-native';
+import { Button } from '@/components/ui/Button';
+import { Card } from '@/components/ui/Card';
+import { Input } from '@/components/ui/Input';
+import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
+import { Screen } from '@/components/ui/Screen';
+import { Spacing } from '@/constants/theme';
+import { getSupplierById, saveSupplier } from '@/database/repositories/supplierRepo';
+import { partySchema } from '@/features/validation/schemas';
+import { syncNow } from '@/services/syncEngine';
+import { useAuthStore } from '@/stores/authStore';
+import { useToastStore } from '@/stores/toastStore';
+
+export default function SupplierFormScreen() {
+  const { id } = useLocalSearchParams<{ id?: string }>();
+  const queryClient = useQueryClient();
+  const business = useAuthStore((s) => s.business);
+  const showToast = useToastStore((s) => s.show);
+
+  const [name, setName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [email, setEmail] = useState('');
+  const [address, setAddress] = useState('');
+  const [gstin, setGstin] = useState('');
+  const [notes, setNotes] = useState('');
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!id) return;
+    getSupplierById(id).then((s) => {
+      if (!s) return;
+      setName(s.name);
+      setPhone(s.phone ?? '');
+      setEmail(s.email ?? '');
+      setAddress(s.address ?? '');
+      setGstin(s.gstin ?? '');
+      setNotes(s.notes ?? '');
+    });
+  }, [id]);
+
+  const handleSave = async () => {
+    if (!business) return;
+    const parsed = partySchema.safeParse({ name, phone, email, address, gstin, notes });
+    if (!parsed.success) {
+      const next: Record<string, string> = {};
+      for (const issue of parsed.error.issues) {
+        const k = String(issue.path[0] ?? '');
+        if (k && !next[k]) next[k] = issue.message;
+      }
+      setErrors(next);
+      return;
+    }
+    setErrors({});
+    setSaving(true);
+    try {
+      await saveSupplier({ id, business_id: business.id, ...parsed.data });
+      queryClient.invalidateQueries();
+      syncNow(business.id).catch(() => undefined);
+      showToast('success', id ? 'Supplier updated' : 'Supplier added');
+      router.back();
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Failed to save supplier');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Screen title={id ? 'Edit Supplier' : 'Add Supplier'} showBack>
+      <KeyboardAwareScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
+        <Card>
+          <Input label="Supplier / Agency Name *" value={name} onChangeText={setName} error={errors.name} />
+          <Input label="Phone Number" value={phone} onChangeText={setPhone} keyboardType="phone-pad" error={errors.phone} />
+          <Input label="Email" value={email} onChangeText={setEmail} autoCapitalize="none" keyboardType="email-address" error={errors.email} />
+          <Input label="Address" value={address} onChangeText={setAddress} multiline />
+          <Input label="GSTIN (Optional)" value={gstin} onChangeText={setGstin} autoCapitalize="characters" />
+          <Input label="Notes" value={notes} onChangeText={setNotes} multiline />
+          <Button title={id ? 'Update Supplier' : 'Save Supplier'} onPress={handleSave} loading={saving} size="lg" fullWidth />
+        </Card>
+      </KeyboardAwareScrollView>
+    </Screen>
+  );
+}
+
+const styles = StyleSheet.create({
+  scroll: { padding: Spacing.md, paddingBottom: 40 },
+});

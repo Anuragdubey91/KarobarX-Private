@@ -1,25 +1,125 @@
 {
   "expo": {
-    "name": "_init_tmp",
-    "slug": "_init_tmp",
+    "name": "KarobarX",
+    "slug": "karobarx",
+    "scheme": "karobarx",
     "version": "1.0.0",
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/45918118-2642-46b0-b61d-25462d435ee4",
+      "checkAutomatically": "ON_ERROR_RECOVERY",
+      "fallbackToCacheTimeout": 0
+    },
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "automatic",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.karobarx.app",
+      "infoPlist": {
+        "NSCameraUsageDescription": "KarobarX uses the camera to scan product barcodes and attach product or receipt photos.",
+        "NSPhotoLibraryUsageDescription": "KarobarX accesses your photo library to attach product images and expense receipts.",
+        "NSMicrophoneUsageDescription": "Allow KarobarX to use your microphone for voice navigation, product search, and voice entry.",
+        "NSSpeechRecognitionUsageDescription": "Allow KarobarX to recognize your voice in Hindi and English.",
+        "ITSAppUsesNonExemptEncryption": false
+      }
     },
     "android": {
+      "package": "com.karobarx.app",
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#0F172A",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.REQUEST_INSTALL_PACKAGES"
+      ],
+      "softwareKeyboardLayoutMode": "resize",
       "predictiveBackGestureEnabled": false
     },
     "web": {
       "favicon": "./assets/favicon.png"
+    },
+    "experiments": {
+      "typedRoutes": true
+    },
+    "plugins": [
+      [
+        "expo-router",
+        {
+          "headers": {
+            "Cross-Origin-Opener-Policy": "same-origin",
+            "Cross-Origin-Embedder-Policy": "require-corp",
+            "Cross-Origin-Resource-Policy": "same-origin"
+          }
+        }
+      ],
+      "expo-status-bar",
+      "expo-sqlite",
+      "expo-secure-store",
+      "expo-sharing",
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#0F172A",
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 180
+        }
+      ],
+      "expo-localization",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow KarobarX to access your camera to scan barcodes and capture photos."
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/icon.png",
+          "color": "#1E40AF"
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow KarobarX to access your photos for product images and expense receipts."
+        }
+      ],
+      "./plugins/whatsapp-queries.plugin.js",
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Allow KarobarX to use your microphone for voice navigation, product search, and voice entry.",
+          "speechRecognitionPermission": "Allow KarobarX to recognize your voice in Hindi and English.",
+          "androidSpeechServicePackages": [
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.as",
+            "com.google.android.tts"
+          ]
+        }
+      ]
+    ],
+    "extra": {
+      "router": {
+        "headers": {
+          "Cross-Origin-Opener-Policy": "same-origin",
+          "Cross-Origin-Embedder-Policy": "require-corp",
+          "Cross-Origin-Resource-Policy": "same-origin"
+        },
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "45918118-2642-46b0-b61d-25462d435ee4"
+      }
     }
   }
 }
