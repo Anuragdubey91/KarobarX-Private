@@ -76,21 +76,50 @@ const ChunkedSecureStoreAdapter = {
   },
 };
 
+export function isValidSupabaseConfig(url: string, anonKey: string): boolean {
+  return (
+    url.startsWith('https://') &&
+    !url.includes('your-project-ref') &&
+    anonKey.length > 20 &&
+    !anonKey.includes('your-supabase-anon-key')
+  );
+}
+
+export function getSupabaseProjectRef(url: string = SUPABASE_URL): string | null {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    if (!host.endsWith('.supabase.co')) return host || null;
+    return host.slice(0, -'.supabase.co'.length) || null;
+  } catch {
+    return null;
+  }
+}
+
 export const SUPABASE_URL = process.env.EXPO_PUBLIC_SUPABASE_URL?.trim() ?? '';
 export const SUPABASE_ANON_KEY = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY?.trim() ?? '';
 
-export const isSupabaseConfigured =
-  SUPABASE_URL.startsWith('https://') &&
-  !SUPABASE_URL.includes('your-project-ref') &&
-  SUPABASE_ANON_KEY.length > 20 &&
-  !SUPABASE_ANON_KEY.includes('your-supabase-anon-key');
+export const isSupabaseConfigured = isValidSupabaseConfig(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 let client: SupabaseClient | null = null;
+let clientConfigKey: string | null = null;
+
+export function resetSupabaseClient(): void {
+  client = null;
+  clientConfigKey = null;
+}
 
 export function getSupabase(): SupabaseClient | null {
-  if (!isSupabaseConfigured) return null;
-  if (!client) {
-    client = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+  const url = process.env.EXPO_PUBLIC_SUPABASE_URL?.trim() || SUPABASE_URL;
+  const anonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY?.trim() || SUPABASE_ANON_KEY;
+  if (!isValidSupabaseConfig(url, anonKey)) return null;
+
+  const nextKey = `${url}::${anonKey}`;
+  if (!client || clientConfigKey !== nextKey) {
+    client = createClient(url, anonKey, {
+      db: {
+        schema: 'public',
+      },
       auth: {
         storage: ChunkedSecureStoreAdapter,
         autoRefreshToken: true,
@@ -98,6 +127,7 @@ export function getSupabase(): SupabaseClient | null {
         detectSessionInUrl: Platform.OS === 'web',
       },
     });
+    clientConfigKey = nextKey;
   }
   return client;
 }

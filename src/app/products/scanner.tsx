@@ -1,12 +1,15 @@
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { router, useLocalSearchParams } from 'expo-router';
 import { Flashlight, X } from 'lucide-react-native';
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Button } from '@/components/ui/Button';
+import { PaidModuleGate, useShopEntitlementGuard } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { getProductByBarcode } from '@/database/repositories/productRepo';
 import { useAppTheme } from '@/hooks/useAppTheme';
+import type { RequiredStaffPermission } from '@/services/staffPermissionGuard';
 import { useAuthStore } from '@/stores/authStore';
 import { usePosStore } from '@/stores/posStore';
 import { useScannerStore } from '@/stores/scannerStore';
@@ -14,15 +17,33 @@ import { useToastStore } from '@/stores/toastStore';
 
 export default function BarcodeScannerScreen() {
   const { colors } = useAppTheme();
+  const { isLocked, isSuspended, canUsePaidModules } = useShopEntitlementGuard();
   const { mode = 'lookup' } = useLocalSearchParams<{ mode?: 'pos' | 'lookup' | 'fill' }>();
   const [permission, requestPermission] = useCameraPermissions();
   const [torch, setTorch] = useState(false);
   const [scanned, setScanned] = useState(false);
 
   const businessId = useAuthStore((s) => s.business?.id);
+  const allowNegativeStock = useAuthStore((s) => s.businessSettings?.allow_negative_stock ?? false);
   const addProduct = usePosStore((s) => s.addProduct);
   const setLastScannedBarcode = useScannerStore((s) => s.setLastScannedBarcode);
   const showToast = useToastStore((s) => s.show);
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current) {
+        clearTimeout(resetTimerRef.current);
+        resetTimerRef.current = null;
+      }
+    };
+  }, []);
+  const scannerPerm: RequiredStaffPermission | RequiredStaffPermission[] =
+    mode === 'fill' ? 'inventory' : mode === 'pos' ? 'pos' : ['pos', 'inventory'];
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: scannerPerm,
+    title: 'Barcode Scanner',
+  });
 
   const handleBarcodeScanned = async ({ data }: { data: string }) => {
     if (scanned || !data) return;
@@ -44,11 +65,22 @@ export default function BarcodeScannerScreen() {
     const product = await getProductByBarcode(businessId, code);
     if (!product) {
       showToast('warning', `No product found for barcode ${code}`);
-      setTimeout(() => setScanned(false), 1400);
+      if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = setTimeout(() => setScanned(false), 1400);
       return;
     }
 
     if (mode === 'pos') {
+      const currentInCart = usePosStore
+        .getState()
+        .items.filter((i) => i.productId === product.id)
+        .reduce((sum, i) => sum + i.quantity, 0);
+      if (!allowNegativeStock && currentInCart + 1 > product.current_stock) {
+        showToast('warning', `Only ${product.current_stock} ${product.unit} in stock`);
+        if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
+        resetTimerRef.current = setTimeout(() => setScanned(false), 1400);
+        return;
+      }
       addProduct(product);
       showToast('success', `Added ${product.name} to cart`);
       router.back();
@@ -57,6 +89,19 @@ export default function BarcodeScannerScreen() {
 
     router.replace(`/products/${product.id}`);
   };
+
+  if (routeGuard.blocked) return routeGuard.fallback;
+
+  if (isLocked || isSuspended || !canUsePaidModules) {
+    return (
+      <PaidModuleGate
+        moduleTitle="Barcode Scanner"
+        requiredPermission={scannerPerm}
+      >
+        {null}
+      </PaidModuleGate>
+    );
+  }
 
   if (!permission) {
     return (

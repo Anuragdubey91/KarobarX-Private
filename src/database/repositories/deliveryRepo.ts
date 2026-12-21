@@ -5,6 +5,8 @@ import {
 } from '@/database/repositories/salesRepo';
 import { enqueueOutbox } from '@/database/repositories/syncRepo';
 import { addMoney, roundMoney } from '@/features/finance/money';
+import { assertActiveSubscriptionEntitlement } from '@/services/entitlementGuard';
+import { assertStaffPermission } from '@/services/staffPermissionGuard';
 import {
   calculatePosTotals,
   type PaymentAllocation,
@@ -43,6 +45,8 @@ export interface CreateDeliveryOrderInput {
 export async function createDeliveryOrder(
   input: CreateDeliveryOrderInput,
 ): Promise<DeliveryOrderDetails> {
+  assertActiveSubscriptionEntitlement('creating delivery orders');
+  assertStaffPermission('deliveries', 'creating delivery orders');
   if (input.items.length === 0) {
     throw new Error('Add at least one item for the delivery order.');
   }
@@ -227,6 +231,8 @@ export async function updateDeliveryOrderStatus(
   orderId: string,
   status: DeliveryOrderStatus,
 ): Promise<void> {
+  assertActiveSubscriptionEntitlement('updating delivery status');
+  assertStaffPermission('deliveries', 'updating delivery status');
   const now = nowIso();
   await withDbTransaction(async (txn) => {
     const existing = await txn.getFirstAsync<DeliveryOrder>(
@@ -274,6 +280,8 @@ export async function convertDeliveryOrderToInvoice(params: {
   staffId?: string | null;
   staffName?: string | null;
 }): Promise<SaleDetails> {
+  assertStaffPermission('deliveries', 'converting delivery order to invoice');
+  assertStaffPermission('pos', 'converting delivery order to invoice');
   return withDbTransaction(
     async (txn) => {
       const order = await txn.getFirstAsync<DeliveryOrder>(

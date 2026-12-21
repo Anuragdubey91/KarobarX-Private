@@ -23,6 +23,7 @@ import { Badge, Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Radii, Spacing, Typography, type ThemeMode } from '@/constants/theme';
 import { listBusinessesByOwner } from '@/database/repositories/businessRepo';
 import { useAppTheme } from '@/hooks/useAppTheme';
@@ -66,6 +67,12 @@ export default function SettingsScreen() {
   const [logoutConfirm, setLogoutConfirm] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'settings',
+    title: 'Settings',
+  });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   const handleSync = async () => {
     if (!business) return;

@@ -425,14 +425,16 @@ export function AdminShell({
           </View>
         </View>
         <View style={{ gap: 6 }}>
-          <Button
-            title="Shop App"
-            variant="outline"
-            size="sm"
-            icon={<ArrowLeft size={14} color={colors.textPrimary} />}
-            onPress={() => router.replace('/')}
-            fullWidth
-          />
+          {session.isSandboxMode ? (
+            <Button
+              title="Shop App"
+              variant="outline"
+              size="sm"
+              icon={<ArrowLeft size={14} color={colors.textPrimary} />}
+              onPress={() => router.replace('/')}
+              fullWidth
+            />
+          ) : null}
           <Button
             title="Logout"
             variant="ghost"
@@ -477,12 +479,14 @@ export function AdminShell({
                 />
               </View>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <Pressable
-                  onPress={() => router.replace('/')}
-                  style={[styles.iconChip, { borderColor: colors.border }]}
-                >
-                  <ArrowLeft size={15} color={colors.textPrimary} />
-                </Pressable>
+                {session.isSandboxMode ? (
+                  <Pressable
+                    onPress={() => router.replace('/')}
+                    style={[styles.iconChip, { borderColor: colors.border }]}
+                  >
+                    <ArrowLeft size={15} color={colors.textPrimary} />
+                  </Pressable>
+                ) : null}
                 <Pressable
                   onPress={handleLogout}
                   style={[styles.iconChip, { borderColor: colors.border }]}

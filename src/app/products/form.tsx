@@ -8,7 +8,9 @@ import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
+import { PaidModuleGate, useShopEntitlementGuard } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { VoiceModal } from '@/components/ui/VoiceModal';
 import { DEFAULT_PRODUCT_CATEGORIES, GST_RATES, PRODUCT_UNITS } from '@/constants/categories';
 import { Radii, Spacing, Typography } from '@/constants/theme';
@@ -23,6 +25,7 @@ import { parseNumericDraft, sanitizeDecimalInputText } from '@/utils/quantity';
 
 export default function ProductFormScreen() {
   const { colors } = useAppTheme();
+  const { isLocked, isSuspended, canUsePaidModules } = useShopEntitlementGuard();
   const { id } = useLocalSearchParams<{ id?: string }>();
   const queryClient = useQueryClient();
   const business = useAuthStore((s) => s.business);
@@ -47,6 +50,10 @@ export default function ProductFormScreen() {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'inventory',
+    title: 'Product Management',
+  });
 
   const isEdit = Boolean(id);
 
@@ -176,6 +183,12 @@ export default function ProductFormScreen() {
       setSaving(false);
     }
   };
+
+  if (routeGuard.blocked) return routeGuard.fallback;
+
+  if (isLocked || isSuspended || !canUsePaidModules) {
+    return <PaidModuleGate moduleTitle="Product Management" requiredPermission="inventory">{null}</PaidModuleGate>;
+  }
 
   return (
     <Screen

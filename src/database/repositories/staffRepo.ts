@@ -2,6 +2,8 @@ import * as Crypto from 'expo-crypto';
 import { getDatabase, withDbTransaction } from '@/database/sqlite';
 import { enqueueOutbox } from '@/database/repositories/syncRepo';
 import { roundMoney } from '@/features/finance/money';
+import { assertActiveSubscriptionEntitlement } from '@/services/entitlementGuard';
+import { assertStaffPermission } from '@/services/staffPermissionGuard';
 import {
   assertRateLimitNotBlocked,
   consumeRateLimitAttempt,
@@ -88,6 +90,8 @@ export async function saveStaffMember(input: {
   permissions: StaffPermissions;
   isActive?: boolean;
 }): Promise<StaffMember> {
+  assertActiveSubscriptionEntitlement('managing staff members');
+  assertStaffPermission('owner_only', 'managing staff members');
   const cleanName = input.name.trim();
   if (cleanName.length < 2) {
     throw new Error('Staff name must be at least 2 characters.');
@@ -300,6 +304,8 @@ export async function authenticateStaffPin(
 }
 
 export async function softDeleteStaffMember(businessId: string, staffId: string): Promise<void> {
+  assertActiveSubscriptionEntitlement('removing staff members');
+  assertStaffPermission('owner_only', 'removing staff members');
   const now = nowIso();
   await withDbTransaction(async (txn) => {
     const existing = await txn.getFirstAsync<RawStaffRow>(

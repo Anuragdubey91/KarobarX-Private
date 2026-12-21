@@ -213,8 +213,8 @@ describe('KarobarX 5-Point Security Hardening & Penetration Suite', () => {
         permissions: DEFAULT_ROLE_PERMISSIONS.cashier,
       });
 
-      // 5 wrong attempts allowed; 6th triggers cooldown
-      for (let i = 0; i < 5; i += 1) {
+      // 4 wrong attempts allowed; 5th (maxAttempts=5) triggers cooldown
+      for (let i = 0; i < 4; i += 1) {
         await expect(authenticateStaffPin(business.id, '0000')).rejects.toThrow('Invalid or inactive staff PIN');
       }
 
@@ -243,7 +243,7 @@ describe('KarobarX 5-Point Security Hardening & Penetration Suite', () => {
         merchantUpiId: 'karobarx@upi',
       });
 
-      for (let i = 1; i <= 6; i += 1) {
+      for (let i = 1; i <= 5; i += 1) {
         await submitPaymentOrderProof({
           paymentOrderId: ord.id,
           utrNumber: `UTRSPAMTEST00${i}`,
@@ -256,7 +256,7 @@ describe('KarobarX 5-Point Security Hardening & Penetration Suite', () => {
       await expect(
         submitPaymentOrderProof({
           paymentOrderId: ord.id,
-          utrNumber: 'UTRSPAMTEST007',
+          utrNumber: 'UTRSPAMTEST006',
           submittedAmount: 99,
           paymentDate: '2026-12-20',
           paymentTime: '16:01',

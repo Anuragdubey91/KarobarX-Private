@@ -6,6 +6,7 @@ import { FlatList, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View
 import { Badge, Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { ListSkeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { listQuotations } from '@/database/repositories/quotationRepo';
@@ -36,6 +37,10 @@ export default function QuotationsListScreen() {
   const business = useAuthStore((s) => s.business);
   const currency = business?.currency ?? 'INR';
   const [status, setStatus] = useState<QuotationStatus | 'all'>('all');
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'quotations',
+    title: 'Quotations',
+  });
 
   const {
     data: quotations = [],
@@ -45,8 +50,10 @@ export default function QuotationsListScreen() {
   } = useQuery({
     queryKey: ['quotations', business?.id, status],
     queryFn: () => listQuotations(business!.id, status),
-    enabled: Boolean(business?.id),
+    enabled: Boolean(business?.id && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   return (
     <Screen

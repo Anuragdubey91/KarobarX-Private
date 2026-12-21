@@ -7,6 +7,7 @@ import { Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Screen } from '@/components/ui/Screen';
 import { SearchBar } from '@/components/ui/SearchBar';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { ListSkeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { listCustomers } from '@/database/repositories/customerRepo';
@@ -21,6 +22,10 @@ export default function CustomersListScreen() {
   const currency = business?.currency ?? 'INR';
   const [search, setSearch] = useState('');
   const debounced = useDebounce(search, 160);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'khata',
+    title: 'Customers',
+  });
 
   const {
     data: customers = [],
@@ -30,8 +35,10 @@ export default function CustomersListScreen() {
   } = useQuery({
     queryKey: ['customers', business?.id, debounced],
     queryFn: () => listCustomers(business!.id, debounced),
-    enabled: Boolean(business?.id),
+    enabled: Boolean(business?.id && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   return (
     <Screen

@@ -1,6 +1,11 @@
 import type * as SQLite from 'expo-sqlite';
 import { getDatabase, withDbTransaction } from '@/database/sqlite';
 import { enqueueOutbox } from '@/database/repositories/syncRepo';
+import { assertActiveSubscriptionEntitlement } from '@/services/entitlementGuard';
+import {
+  assertStaffPermission,
+  checkStaffPermission,
+} from '@/services/staffPermissionGuard';
 import type { Customer, Sale } from '@/types/database';
 import { generateId, nowIso } from '@/utils/id';
 
@@ -103,6 +108,10 @@ export async function getCustomerById(customerId: string): Promise<Customer | nu
 }
 
 export async function saveCustomer(input: SavePartyInput): Promise<Customer> {
+  assertActiveSubscriptionEntitlement('saving customers');
+  if (!checkStaffPermission('khata') && !checkStaffPermission('pos')) {
+    assertStaffPermission('khata', 'saving customers');
+  }
   const now = nowIso();
   return withDbTransaction(async (txn) => {
     const existing = input.id
@@ -169,6 +178,8 @@ export async function saveCustomer(input: SavePartyInput): Promise<Customer> {
 }
 
 export async function softDeleteCustomer(businessId: string, customerId: string): Promise<void> {
+  assertActiveSubscriptionEntitlement('deleting customers');
+  assertStaffPermission('khata', 'deleting customers');
   await withDbTransaction(async (txn) => {
     const existing = await txn.getFirstAsync<Customer>(
       'SELECT * FROM customers WHERE id = ? AND business_id = ?',

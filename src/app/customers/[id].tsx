@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { KeyboardSafeModal } from '@/components/ui/KeyboardSafeModal';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
@@ -61,24 +62,30 @@ export default function CustomerDetailScreen() {
   const [confirmDel, setConfirmDel] = useState(false);
   const [shareBusy, setShareBusy] = useState<'pdf' | 'wa_pdf' | 'wa_text' | 'receipt_pdf' | 'receipt_wa' | null>(null);
   const [whatsAppModal, setWhatsAppModal] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'khata',
+    title: 'Customer Ledger',
+  });
 
   const { data: customer, isLoading } = useQuery({
     queryKey: ['customer', id],
     queryFn: () => getCustomerById(id),
-    enabled: Boolean(id),
+    enabled: Boolean(id && !routeGuard.blocked),
   });
 
   const { data: stats } = useQuery({
     queryKey: ['customer-stats', business?.id, id],
     queryFn: () => getCustomerStats(business!.id, id),
-    enabled: Boolean(business?.id && id),
+    enabled: Boolean(business?.id && id && !routeGuard.blocked),
   });
 
   const { data: ledger = [] } = useQuery({
     queryKey: ['customer-ledger', business?.id, id],
     queryFn: () => listCustomerLedger(business!.id, id),
-    enabled: Boolean(business?.id && id),
+    enabled: Boolean(business?.id && id && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   const handleSaveEntry = async () => {
     if (!business || !customer || !entryType) return;

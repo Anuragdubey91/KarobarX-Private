@@ -9,6 +9,7 @@ import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { saveBusinessAndSettings } from '@/database/repositories/businessRepo';
 import type { SaleDetails } from '@/database/repositories/salesRepo';
@@ -52,6 +53,10 @@ export default function InvoiceCustomizationScreen() {
   );
   const [footer, setFooter] = useState(settings?.invoice_footer ?? 'Thank you for your business!');
   const [saving, setSaving] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'settings',
+    title: 'Invoice Customization',
+  });
 
   const previewDetails = useMemo<SaleDetails>(() => {
     const now = new Date().toISOString();
@@ -128,6 +133,8 @@ export default function InvoiceCustomizationScreen() {
       auditLogs: [],
     };
   }, [business, settings?.invoice_prefix]);
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   const handleSave = async () => {
     if (!user || !business || !settings) return;

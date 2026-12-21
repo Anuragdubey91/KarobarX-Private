@@ -1,12 +1,15 @@
-import { router } from 'expo-router';
+import { type Href, Redirect, router } from 'expo-router';
 import { BookOpenCheck, CloudCog, ReceiptText } from 'lucide-react-native';
 import React, { useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Button } from '@/components/ui/Button';
 import { LogoMark } from '@/components/ui/LogoMark';
 import { Radii, Spacing, Typography } from '@/constants/theme';
+import { isVerifiedPlatformRoleSession } from '@/features/auth/authRouting';
 import { useAppTheme } from '@/hooks/useAppTheme';
+import { useAdminStore } from '@/stores/adminStore';
+import { useAuthStore } from '@/stores/authStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 
 const SLIDES = [
@@ -47,7 +50,35 @@ export default function OnboardingScreen() {
   const language = useSettingsStore((s) => s.language);
   const setLanguage = useSettingsStore((s) => s.setLanguage);
   const markOnboardingSeen = useSettingsStore((s) => s.markOnboardingSeen);
+  const user = useAuthStore((s) => s.user);
+  const isOfflineSession = useAuthStore((s) => s.isOfflineSession);
+  const adminInitialized = useAdminStore((s) => s.initialized);
+  const adminVerifying = useAdminStore((s) => s.verifying);
+  const adminServerVerified = useAdminStore((s) => s.serverVerified);
+  const adminSession = useAdminStore((s) => s.session);
+  const isAdminSessionExpired = useAdminStore((s) => s.isSessionExpired);
   const [step, setStep] = useState(0);
+
+  if (user && !isOfflineSession && (!adminInitialized || adminVerifying)) {
+    return (
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background, justifyContent: 'center', alignItems: 'center' }]}>
+        <ActivityIndicator size="small" color={colors.primary} />
+      </SafeAreaView>
+    );
+  }
+
+  if (
+    user &&
+    isVerifiedPlatformRoleSession({
+      adminSession,
+      adminServerVerified,
+      adminSessionExpired: isAdminSessionExpired(),
+      userId: user.id,
+      isOfflineSession,
+    })
+  ) {
+    return <Redirect href={'/admin' as Href} />;
+  }
 
   const slide = SLIDES[step];
   const Icon = slide.icon;

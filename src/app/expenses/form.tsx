@@ -8,7 +8,9 @@ import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
+import { PaidModuleGate, useShopEntitlementGuard } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { DEFAULT_EXPENSE_CATEGORIES } from '@/constants/categories';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { getExpenseById, saveExpense } from '@/database/repositories/expenseRepo';
@@ -22,6 +24,7 @@ import { toDateInputString } from '@/utils/date';
 
 export default function ExpenseFormScreen() {
   const { colors } = useAppTheme();
+  const { isLocked, isSuspended, canUsePaidModules } = useShopEntitlementGuard();
   const { id } = useLocalSearchParams<{ id?: string }>();
   const queryClient = useQueryClient();
   const business = useAuthStore((s) => s.business);
@@ -36,6 +39,10 @@ export default function ExpenseFormScreen() {
   const [notes, setNotes] = useState('');
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'reports',
+    title: 'Expenses',
+  });
 
   useEffect(() => {
     if (!id) return;
@@ -104,6 +111,12 @@ export default function ExpenseFormScreen() {
       setSaving(false);
     }
   };
+
+  if (routeGuard.blocked) return routeGuard.fallback;
+
+  if (isLocked || isSuspended || !canUsePaidModules) {
+    return <PaidModuleGate moduleTitle="Expenses" requiredPermission="reports">{null}</PaidModuleGate>;
+  }
 
   return (
     <Screen title={id ? 'Edit Expense' : 'Add Expense'} showBack>

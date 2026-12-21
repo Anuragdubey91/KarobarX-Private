@@ -4,7 +4,9 @@ import React from 'react';
 import { FlatList, RefreshControl, StyleSheet, Text, View } from 'react-native';
 import { Badge, Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { PaidModuleGate, useShopEntitlementGuard } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
+import { ShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { ListSkeleton } from '@/components/ui/Skeleton';
 import { Spacing, Typography } from '@/constants/theme';
 import {
@@ -18,6 +20,7 @@ import { formatDateTime } from '@/utils/date';
 
 export default function StaffActivityScreen() {
   const { colors } = useAppTheme();
+  const { isLocked, isSuspended, canUsePaidModules } = useShopEntitlementGuard();
   const business = useAuthStore((s) => s.business);
   const currency = business?.currency ?? 'INR';
 
@@ -38,8 +41,17 @@ export default function StaffActivityScreen() {
     enabled: Boolean(business?.id),
   });
 
+  if (isLocked || isSuspended || !canUsePaidModules) {
+    return (
+      <ShopRouteGuard requiredPermission="owner_only" title="Staff Activity">
+        <PaidModuleGate moduleTitle="Staff Activity">{null}</PaidModuleGate>
+      </ShopRouteGuard>
+    );
+  }
+
   return (
-    <Screen title="Staff Activity & Sales" showBack keyboardSafe={false}>
+    <ShopRouteGuard requiredPermission="owner_only" title="Staff Activity">
+      <Screen title="Staff Activity & Sales" showBack keyboardSafe={false}>
       {isLoading ? (
         <ListSkeleton />
       ) : (
@@ -105,7 +117,8 @@ export default function StaffActivityScreen() {
           )}
         />
       )}
-    </Screen>
+      </Screen>
+    </ShopRouteGuard>
   );
 }
 

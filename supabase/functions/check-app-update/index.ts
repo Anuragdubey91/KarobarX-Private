@@ -1,9 +1,10 @@
 // Supabase Edge Function: check-app-update
 // Status: PENDING SUPABASE CONFIGURATION (deploy with `supabase functions deploy check-app-update`)
-// Rate-limited endpoint returning the active published KarobarX release manifest.
+// Rate-limited endpoint returning the active published KarobarX release manifest without exposing internal admin UUIDs.
 
 // @ts-nocheck
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { extractTrustedClientIp } from '../_shared/security.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -13,6 +14,12 @@ const corsHeaders = {
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
+  }
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    return new Response(JSON.stringify({ error: 'Method not allowed.' }), {
+      status: 405,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
   }
 
   try {
@@ -26,9 +33,13 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    const serviceClient = createClient(supabaseUrl, serviceRoleKey);
-    const client = createClient(supabaseUrl, supabaseAnonKey);
-    const callerIp = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
+    const serviceClient = createClient(supabaseUrl, serviceRoleKey, {
+      db: { schema: 'public' },
+    });
+    const client = createClient(supabaseUrl, supabaseAnonKey, {
+      db: { schema: 'public' },
+    });
+    const callerIp = extractTrustedClientIp(req.headers);
     const { data: rl, error: rlErr } = await serviceClient.rpc('check_and_consume_rate_limit', {
       p_action: 'app_update_check',
       p_subject: callerIp,
@@ -58,7 +69,7 @@ Deno.serve(async (req: Request) => {
 
     const { data, error } = await client
       .from('app_releases')
-      .select('id, version, min_supported_version, runtime_version, release_channel, ota_channel, update_type, apk_url, apk_size_label, apk_sha256, requires_native_apk, release_notes, status, is_current_active, published_by, published_at')
+      .select('id, version, min_supported_version, runtime_version, release_channel, ota_channel, update_type, apk_url, apk_size_label, apk_sha256, requires_native_apk, release_notes, status, is_current_active, published_at')
       .eq('status', 'published')
       .eq('is_current_active', true)
       .order('published_at', { ascending: false })

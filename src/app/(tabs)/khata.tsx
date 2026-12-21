@@ -10,8 +10,10 @@ import { EmptyState } from '@/components/ui/EmptyState';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { KeyboardSafeModal } from '@/components/ui/KeyboardSafeModal';
+import { SubscriptionStatusBanner } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
 import { SearchBar } from '@/components/ui/SearchBar';
+import { StaffAccessDeniedScreen } from '@/components/ui/ShopRouteGuard';
 import { ListSkeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { listCustomers } from '@/database/repositories/customerRepo';
@@ -39,10 +41,15 @@ export default function KhataScreen() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const business = useAuthStore((s) => s.business);
+  const activeStaff = useAuthStore((s) => s.activeStaff);
+  const hasPermission = useAuthStore((s) => s.hasPermission);
+  const canAccessKhata = hasPermission('khata');
+  const canManageSuppliers = hasPermission('purchases');
   const showToast = useToastStore((s) => s.show);
   const currency = business?.currency ?? 'INR';
 
   const [tab, setTab] = useState<KhataTab>('customers');
+  const activeTab: KhataTab = tab === 'suppliers' && !canManageSuppliers ? 'customers' : tab;
   const [search, setSearch] = useState('');
   const debounced = useDebounce(search, 160);
 
@@ -87,8 +94,12 @@ export default function KhataScreen() {
   } = useQuery({
     queryKey: ['suppliers', business?.id, debounced],
     queryFn: () => listSuppliers(business!.id, debounced),
-    enabled: Boolean(business?.id) && tab === 'suppliers',
+    enabled: Boolean(business?.id) && activeTab === 'suppliers' && canManageSuppliers,
   });
+
+  if (!canAccessKhata) {
+    return <StaffAccessDeniedScreen requiredPermission="khata" title={t('khataTitle')} />;
+  }
 
   const handleSaveEntry = async () => {
     if (!business || !entryModal) return;
@@ -152,25 +163,30 @@ export default function KhataScreen() {
     }
   };
 
-  const listData = tab === 'customers' ? customers : suppliers;
-  const isLoading = tab === 'customers' ? loadingCust : loadingSup;
+  const listData = activeTab === 'customers' ? customers : suppliers;
+  const isLoading = activeTab === 'customers' ? loadingCust : loadingSup;
 
   return (
     <Screen
       title={t('khataTitle')}
       rightAction={
-        <Pressable
-          onPress={() => router.push(tab === 'customers' ? '/customers/form' : '/suppliers/form')}
-          style={[styles.addBtn, { backgroundColor: colors.primary }]}
-        >
-          <Plus size={16} color="#FFFFFF" />
-          <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>
-            {tab === 'customers' ? 'Customer' : 'Supplier'}
-          </Text>
-        </Pressable>
+        activeTab === 'customers' || canManageSuppliers ? (
+          <Pressable
+            onPress={() => router.push(activeTab === 'customers' ? '/customers/form' : '/suppliers/form')}
+            style={[styles.addBtn, { backgroundColor: colors.primary }]}
+          >
+            <Plus size={16} color="#FFFFFF" />
+            <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>
+              {activeTab === 'customers' ? 'Customer' : 'Supplier'}
+            </Text>
+          </Pressable>
+        ) : undefined
       }
       keyboardSafe={false}
     >
+      <View style={{ paddingHorizontal: Spacing.md, paddingTop: Spacing.sm }}>
+        <SubscriptionStatusBanner />
+      </View>
       {/* Summary Cards */}
       <View style={styles.summaryRow}>
         <Card style={{ flex: 1, padding: 12 }}>
@@ -191,8 +207,8 @@ export default function KhataScreen() {
             </Text>
             <ArrowUpRight size={14} color={colors.danger} />
           </View>
-          <Text style={[styles.sumVal, { color: colors.danger }]}>
-            {formatMoney(totals?.totalSupplierPayable ?? 0, currency)}
+          <Text style={[styles.sumVal, { color: canManageSuppliers ? colors.danger : colors.textMuted }]}>
+            {canManageSuppliers ? formatMoney(totals?.totalSupplierPayable ?? 0, currency) : 'Restricted'}
           </Text>
         </Card>
       </View>
@@ -204,31 +220,37 @@ export default function KhataScreen() {
             onPress={() => setTab('customers')}
             style={[
               styles.segBtn,
-              tab === 'customers' ? { backgroundColor: colors.surface } : undefined,
+              activeTab === 'customers' ? { backgroundColor: colors.surface } : undefined,
             ]}
           >
             <Text
               style={{
                 fontSize: 13,
                 fontWeight: '600',
-                color: tab === 'customers' ? colors.primary : colors.textSecondary,
+                color: activeTab === 'customers' ? colors.primary : colors.textSecondary,
               }}
             >
               {t('customersTab')}
             </Text>
           </Pressable>
           <Pressable
-            onPress={() => setTab('suppliers')}
+            onPress={() => {
+              if (!canManageSuppliers) {
+                showToast('error', `Access restricted for ${activeStaff?.role ?? 'staff'} role`);
+                return;
+              }
+              setTab('suppliers');
+            }}
             style={[
               styles.segBtn,
-              tab === 'suppliers' ? { backgroundColor: colors.surface } : undefined,
+              activeTab === 'suppliers' ? { backgroundColor: colors.surface } : undefined,
             ]}
           >
             <Text
               style={{
                 fontSize: 13,
                 fontWeight: '600',
-                color: tab === 'suppliers' ? colors.primary : colors.textSecondary,
+                color: activeTab === 'suppliers' ? colors.primary : colors.textSecondary,
               }}
             >
               {t('suppliersTab')}

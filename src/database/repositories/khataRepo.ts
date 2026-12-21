@@ -1,6 +1,8 @@
 import { getDatabase, withDbTransaction } from '@/database/sqlite';
 import { enqueueOutbox } from '@/database/repositories/syncRepo';
 import { addMoney, roundMoney, subtractMoney } from '@/features/finance/money';
+import { assertActiveSubscriptionEntitlement } from '@/services/entitlementGuard';
+import { assertStaffPermission } from '@/services/staffPermissionGuard';
 import type {
   CustomerLedgerEntry,
   ExpensePaymentMethod,
@@ -30,6 +32,8 @@ export interface RecordCustomerUdhaarJamaInput {
 export async function recordCustomerUdhaarJama(
   params: RecordCustomerUdhaarJamaInput,
 ): Promise<CustomerLedgerEntry> {
+  assertActiveSubscriptionEntitlement('recording Udhaar Jama payments');
+  assertStaffPermission('khata', 'recording Udhaar Jama payments');
   const amount = roundMoney(params.amount);
   if (!Number.isFinite(amount) || amount <= 0) {
     throw new Error('Payment amount must be greater than zero.');
@@ -206,6 +210,8 @@ export async function reconcilePendingCustomerJama(params: {
   staffId?: string | null;
   staffName?: string | null;
 }): Promise<CustomerLedgerEntry> {
+  assertActiveSubscriptionEntitlement('verifying pending Udhaar Jama payments');
+  assertStaffPermission('khata', 'verifying pending Udhaar Jama payments');
   if (!params.confirmed) {
     throw new Error('Keep payment pending until bank/UPI credit is confirmed.');
   }
@@ -339,6 +345,8 @@ export async function addCustomerKhataEntry(params: {
   entryDate?: string;
   notes?: string | null;
 }): Promise<CustomerLedgerEntry> {
+  assertActiveSubscriptionEntitlement('updating customer khata');
+  assertStaffPermission('khata', 'updating customer khata');
   if (params.amount <= 0) throw new Error('Amount must be greater than zero');
   const now = nowIso();
   const amount = roundMoney(params.amount);
@@ -443,6 +451,8 @@ export async function addSupplierKhataEntry(params: {
   entryDate?: string;
   notes?: string | null;
 }): Promise<SupplierLedgerEntry> {
+  assertActiveSubscriptionEntitlement('updating supplier khata');
+  assertStaffPermission('purchases', 'updating supplier khata');
   if (params.amount <= 0) throw new Error('Amount must be greater than zero');
   const now = nowIso();
   const amount = roundMoney(params.amount);

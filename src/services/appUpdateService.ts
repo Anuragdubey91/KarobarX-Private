@@ -174,6 +174,7 @@ export function evaluateReleaseAgainstInstalled(
     installed.otaUpdatesEnabled;
 
   const isMandatory = release.update_type === 'mandatory' || belowMinimum;
+  const hasValidApkUrl = Boolean(release.apk_url && isValidApkDownloadUrl(release.apk_url));
 
   return {
     status: isMandatory ? 'mandatory' : 'optional',
@@ -181,7 +182,11 @@ export function evaluateReleaseAgainstInstalled(
     installedVersion: installed.version,
     installedRuntimeVersion: installed.runtimeVersion,
     canApplyOta: runtimeCompatible,
-    requiresNativeApk: release.requires_native_apk || release.release_channel === 'apk' || release.runtime_version !== installed.runtimeVersion,
+    requiresNativeApk:
+      hasValidApkUrl &&
+      (release.requires_native_apk ||
+        release.release_channel === 'apk' ||
+        release.runtime_version !== installed.runtimeVersion),
     reason: belowMinimum
       ? `Installed version ${installed.version} is below minimum supported version ${release.min_supported_version}.`
       : undefined,
@@ -299,19 +304,28 @@ export async function downloadAndInstallAndroidApk(release: AppReleaseRecord): P
     throw new Error('Downloaded APK file is empty or missing on device storage.');
   }
 
-  if (release.apk_sha256 && release.apk_sha256.trim()) {
-    const expected = release.apk_sha256.trim().toLowerCase();
-    const actual = await computeFileSha256Hex(downloaded);
-    if (!actual || actual !== expected) {
-      try {
-        downloaded.delete();
-      } catch {
-        // Ignore cleanup failure
-      }
-      throw new Error(
-        'APK integrity check failed (SHA-256 mismatch). Installation blocked for security.',
-      );
+  const expectedSha = release.apk_sha256?.trim().toLowerCase() ?? '';
+  if (!expectedSha || !isValidSha256Hex(expectedSha)) {
+    try {
+      downloaded.delete();
+    } catch {
+      // Ignore cleanup failure
     }
+    throw new Error(
+      'APK integrity digest (SHA-256) is missing or invalid for this release. Installation blocked for security.',
+    );
+  }
+
+  const actual = await computeFileSha256Hex(downloaded);
+  if (!actual || actual !== expectedSha) {
+    try {
+      downloaded.delete();
+    } catch {
+      // Ignore cleanup failure
+    }
+    throw new Error(
+      'APK integrity check failed (SHA-256 mismatch). Installation blocked for security.',
+    );
   }
 
   const intentLauncher = getIntentLauncherModule();

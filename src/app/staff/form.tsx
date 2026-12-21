@@ -8,7 +8,9 @@ import { Card } from '@/components/ui/Card';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
+import { PaidModuleGate, useShopEntitlementGuard } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
+import { ShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
   getStaffMemberById,
@@ -39,6 +41,7 @@ const PERMISSION_LABELS: { key: keyof StaffPermissions; label: string }[] = [
 
 export default function StaffFormScreen() {
   const { colors } = useAppTheme();
+  const { isLocked, isSuspended, canUsePaidModules } = useShopEntitlementGuard();
   const { id } = useLocalSearchParams<{ id?: string }>();
   const queryClient = useQueryClient();
   const business = useAuthStore((s) => s.business);
@@ -127,8 +130,17 @@ export default function StaffFormScreen() {
     }
   };
 
+  if (isLocked || isSuspended || !canUsePaidModules) {
+    return (
+      <ShopRouteGuard requiredPermission="owner_only" title="Staff & Access">
+        <PaidModuleGate moduleTitle="Staff & Access">{null}</PaidModuleGate>
+      </ShopRouteGuard>
+    );
+  }
+
   return (
-    <Screen
+    <ShopRouteGuard requiredPermission="owner_only" title="Staff & Access">
+      <Screen
       title={isEdit ? 'Edit Staff Member' : 'Add Staff Member'}
       showBack
       rightAction={
@@ -230,7 +242,8 @@ export default function StaffFormScreen() {
         onConfirm={handleDelete}
         onCancel={() => setConfirmDelete(false)}
       />
-    </Screen>
+      </Screen>
+    </ShopRouteGuard>
   );
 }
 

@@ -8,8 +8,10 @@ import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { NumericDraftInput } from '@/components/ui/NumericDraftInput';
+import { PaidModuleGate, useShopEntitlementGuard } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
 import { SearchBar } from '@/components/ui/SearchBar';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { listCustomers } from '@/database/repositories/customerRepo';
 import { createDeliveryOrder } from '@/database/repositories/deliveryRepo';
@@ -26,6 +28,7 @@ import { roundQuantity } from '@/utils/quantity';
 
 export default function CreateDeliveryOrderScreen() {
   const { colors } = useAppTheme();
+  const { isLocked, isSuspended, canUsePaidModules } = useShopEntitlementGuard();
   const queryClient = useQueryClient();
   const business = useAuthStore((s) => s.business);
   const settings = useAuthStore((s) => s.businessSettings);
@@ -45,17 +48,21 @@ export default function CreateDeliveryOrderScreen() {
   const [notes, setNotes] = useState('');
   const [custModal, setCustModal] = useState(false);
   const [saving, setSaving] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'deliveries',
+    title: 'Delivery Orders',
+  });
 
   const { data: products = [] } = useQuery({
     queryKey: ['products-delivery', business?.id, search],
     queryFn: () => listProducts(business!.id, { search }),
-    enabled: Boolean(business?.id),
+    enabled: Boolean(business?.id && !routeGuard.blocked),
   });
 
   const { data: customers = [] } = useQuery({
     queryKey: ['customers-delivery', business?.id],
     queryFn: () => listCustomers(business!.id),
-    enabled: Boolean(business?.id),
+    enabled: Boolean(business?.id && !routeGuard.blocked),
   });
 
   const deliveryCharge = Math.max(0, Number(deliveryChargeText) || 0);
@@ -160,6 +167,12 @@ export default function CreateDeliveryOrderScreen() {
       setSaving(false);
     }
   };
+
+  if (routeGuard.blocked) return routeGuard.fallback;
+
+  if (isLocked || isSuspended || !canUsePaidModules) {
+    return <PaidModuleGate moduleTitle="Delivery Orders" requiredPermission="deliveries">{null}</PaidModuleGate>;
+  }
 
   return (
     <Screen title="New Delivery Order" showBack>

@@ -2,13 +2,14 @@ import { useQueryClient } from '@tanstack/react-query';
 import * as FileSystem from 'expo-file-system';
 import { Download, RotateCcw, Share2 } from 'lucide-react-native';
 import React, { useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Platform, StyleSheet, Text, View } from 'react-native';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Spacing, Typography } from '@/constants/theme';
 import {
   exportBusinessBackup,
@@ -18,7 +19,7 @@ import {
 import { getBusinessReport } from '@/database/repositories/reportsRepo';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import { exportReportCsv } from '@/services/pdfService';
-import { getShareOutcomeToast, shareDocumentFile } from '@/services/shareService';
+import { getShareOutcomeToast, shareDocumentFile, writeCacheTextFile } from '@/services/shareService';
 import { useAuthStore } from '@/stores/authStore';
 import { useToastStore } from '@/stores/toastStore';
 
@@ -30,6 +31,7 @@ export default function BackupExportScreen() {
   const showToast = useToastStore((s) => s.show);
 
   const readSnapshots = (): { name: string; uri: string }[] => {
+    if (Platform.OS === 'web') return [];
     try {
       const dir = new FileSystem.Directory(FileSystem.Paths.document, 'karobarx-backups');
       if (!dir.exists) return [];
@@ -44,6 +46,13 @@ export default function BackupExportScreen() {
   const [restoreJson, setRestoreJson] = useState('');
   const [pendingRestore, setPendingRestore] = useState<KarobarXBackupPayload | null>(null);
   const [busy, setBusy] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'owner_only',
+    allowWhenSuspended: true,
+    title: 'Backup & Export',
+  });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   const loadSnapshots = () => {
     setSnapshots(readSnapshots());
@@ -54,12 +63,34 @@ export default function BackupExportScreen() {
     setBusy(true);
     try {
       const payload = await exportBusinessBackup(business.id);
+      const serialized = JSON.stringify(payload, null, 2);
+
+      if (Platform.OS === 'web') {
+        const webUri = await writeCacheTextFile(
+          serialized,
+          `${business.name}_Backup`,
+          'json',
+          'application/json;charset=utf-8;',
+        );
+        const outcome = await shareDocumentFile({
+          sourceUri: webUri,
+          filenamePrefix: `${business.name}_Backup`,
+          extension: 'json',
+          mimeType: 'application/json',
+          dialogTitle: 'Download KarobarX Backup',
+        });
+        const toast = getShareOutcomeToast(outcome, 'Backup downloaded');
+        if (toast) showToast(toast.type, toast.text);
+        else showToast('success', 'Backup downloaded');
+        return;
+      }
+
       const dir = new FileSystem.Directory(FileSystem.Paths.document, 'karobarx-backups');
       if (!dir.exists) dir.create({ intermediates: true });
 
       const filename = `karobarx_backup_${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
       const file = new FileSystem.File(dir, filename);
-      await Promise.resolve(file.write(JSON.stringify(payload, null, 2)));
+      await Promise.resolve(file.write(serialized));
       loadSnapshots();
 
       if (shareAfter) {

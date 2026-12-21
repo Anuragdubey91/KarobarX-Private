@@ -7,6 +7,7 @@ import { Badge, Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Screen } from '@/components/ui/Screen';
 import { SearchBar } from '@/components/ui/SearchBar';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { ListSkeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { listSales } from '@/database/repositories/salesRepo';
@@ -26,6 +27,10 @@ export default function SalesHistoryScreen() {
   const [status, setStatus] = useState<(typeof STATUS_TABS)[number]>('all');
   const [search, setSearch] = useState('');
   const debounced = useDebounce(search, 160);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'pos',
+    title: 'Sales & Invoices',
+  });
 
   const {
     data: sales = [],
@@ -35,8 +40,10 @@ export default function SalesHistoryScreen() {
   } = useQuery({
     queryKey: ['sales', business?.id, status, debounced],
     queryFn: () => listSales(business!.id, { status, search: debounced }),
-    enabled: Boolean(business?.id),
+    enabled: Boolean(business?.id && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   return (
     <Screen title="Sales & Invoices" showBack keyboardSafe={false}>

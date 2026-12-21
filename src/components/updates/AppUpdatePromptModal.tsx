@@ -1,4 +1,4 @@
-import { type Href, router } from 'expo-router';
+import { type Href, router, usePathname } from 'expo-router';
 import { AlertTriangle, DownloadCloud, LifeBuoy, RefreshCw, ShieldCheck } from 'lucide-react-native';
 import React, { useEffect, useState } from 'react';
 import { Modal, StyleSheet, Text, View } from 'react-native';
@@ -18,6 +18,7 @@ import { useToastStore } from '@/stores/toastStore';
 
 export function AppUpdatePromptModal() {
   const { colors } = useAppTheme();
+  const pathname = usePathname();
   const showToast = useToastStore((s) => s.show);
 
   const [evalResult, setEvalResult] = useState<UpdateEvaluationResult | null>(null);
@@ -44,6 +45,8 @@ export function AppUpdatePromptModal() {
 
   if (!evalResult || !evalResult.release) return null;
   if (evalResult.status === 'optional' && dismissedOptional) return null;
+  // Allow users to reach critical Account & Backup and Support & Plans screens when opened from mandatory modal
+  if (pathname === '/settings/backup-export' || pathname === '/subscription') return null;
 
   const isMandatory = evalResult.status === 'mandatory';
   const rel = evalResult.release;

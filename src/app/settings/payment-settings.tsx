@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { saveBusinessAndSettings } from '@/database/repositories/businessRepo';
 import { paymentSettingsSchema } from '@/features/validation/schemas';
@@ -65,6 +66,12 @@ export default function PaymentSettingsScreen() {
   );
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'settings',
+    title: 'Payment & UPI Settings',
+  });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   const handleSave = async () => {
     if (!user || !business || !settings) return;

@@ -19,6 +19,7 @@ import { InvoicePreviewCard } from '@/components/invoices/InvoicePreviewCard';
 import { Badge, Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { getCustomerById } from '@/database/repositories/customerRepo';
@@ -50,12 +51,18 @@ export default function PaymentReceiptScreen() {
   >(null);
   const [whatsAppModal, setWhatsAppModal] = useState(false);
   const offscreenCardRef = useRef<ComponentRef<typeof View>>(null);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'pos',
+    title: 'Payment Receipt',
+  });
 
   const { data: details, isLoading } = useQuery({
     queryKey: ['sale-receipt', id],
     queryFn: () => getSaleDetails(id),
-    enabled: Boolean(id),
+    enabled: Boolean(id && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   if (isLoading || !details) {
     return (

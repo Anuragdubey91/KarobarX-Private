@@ -15,8 +15,15 @@ export interface AdminSession {
 
 interface AdminStoreState {
   session: AdminSession | null;
+  initialized: boolean;
+  verifying: boolean;
+  serverVerified: boolean;
+  verificationError: string | null;
   lastActivityAt: number;
-  setSession: (session: AdminSession | null) => void;
+  setInitialized: (initialized: boolean) => void;
+  setVerifying: (verifying: boolean) => void;
+  setVerificationError: (error: string | null) => void;
+  setSession: (session: AdminSession | null, options?: { serverVerified?: boolean }) => void;
   touchActivity: () => void;
   isSessionExpired: (nowMs?: number) => boolean;
   clearAdminSession: () => void;
@@ -24,12 +31,24 @@ interface AdminStoreState {
 
 export const useAdminStore = create<AdminStoreState>((set, get) => ({
   session: null,
+  initialized: false,
+  verifying: false,
+  serverVerified: false,
+  verificationError: null,
   lastActivityAt: 0,
 
-  setSession: (session) =>
+  setInitialized: (initialized) => set({ initialized }),
+
+  setVerifying: (verifying) => set({ verifying }),
+
+  setVerificationError: (verificationError) => set({ verificationError }),
+
+  setSession: (session, options) =>
     set({
       session,
       lastActivityAt: session ? Date.now() : 0,
+      serverVerified: Boolean(session && !session.isSandboxMode && options?.serverVerified),
+      ...(session ? { verificationError: null } : {}),
     }),
 
   touchActivity: () => {
@@ -47,5 +66,5 @@ export const useAdminStore = create<AdminStoreState>((set, get) => ({
     return false;
   },
 
-  clearAdminSession: () => set({ session: null, lastActivityAt: 0 }),
+  clearAdminSession: () => set({ session: null, lastActivityAt: 0, serverVerified: false }),
 }));

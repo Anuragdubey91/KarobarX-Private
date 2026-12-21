@@ -7,6 +7,7 @@ import { Badge, Card } from '@/components/ui/Card';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { ListSkeleton } from '@/components/ui/Skeleton';
 import { DEFAULT_EXPENSE_CATEGORIES } from '@/constants/categories';
 import { Radii, Spacing, Typography } from '@/constants/theme';
@@ -32,11 +33,15 @@ export default function ExpensesListScreen() {
   const [category, setCategory] = useState('All');
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'reports',
+    title: 'Expenses',
+  });
 
   const { data: summary } = useQuery({
     queryKey: ['expense-summary', business?.id],
     queryFn: () => getExpenseSummary(business!.id),
-    enabled: Boolean(business?.id),
+    enabled: Boolean(business?.id && !routeGuard.blocked),
   });
 
   const {
@@ -47,8 +52,10 @@ export default function ExpensesListScreen() {
   } = useQuery({
     queryKey: ['expenses', business?.id, category],
     queryFn: () => listExpenses(business!.id, { category }),
-    enabled: Boolean(business?.id),
+    enabled: Boolean(business?.id && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   const handleDelete = async () => {
     if (!business || !deleteId) return;

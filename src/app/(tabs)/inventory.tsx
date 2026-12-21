@@ -5,6 +5,7 @@ import React, { useMemo, useState } from 'react';
 import { FlatList, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Badge, Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { SubscriptionStatusBanner, useShopEntitlementGuard } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
 import { SearchBar } from '@/components/ui/SearchBar';
 import { ListSkeleton } from '@/components/ui/Skeleton';
@@ -20,6 +21,7 @@ import { useAuthStore } from '@/stores/authStore';
 export default function InventoryScreen() {
   const { colors } = useAppTheme();
   const { t } = useTranslation();
+  const { canUsePaidModules } = useShopEntitlementGuard();
   const business = useAuthStore((s) => s.business);
   const hasPermission = useAuthStore((s) => s.hasPermission);
   const canEditInventory = hasPermission('inventory');
@@ -63,7 +65,7 @@ export default function InventoryScreen() {
     <Screen
       title={t('inventoryTitle')}
       rightAction={
-        canEditInventory ? (
+        canEditInventory && canUsePaidModules ? (
           <Pressable
             onPress={() => router.push('/products/form')}
             style={[styles.addBtn, { backgroundColor: colors.primary }]}
@@ -75,6 +77,9 @@ export default function InventoryScreen() {
       }
       keyboardSafe={false}
     >
+      <View style={{ paddingHorizontal: Spacing.md, paddingTop: Spacing.sm }}>
+        <SubscriptionStatusBanner />
+      </View>
       {/* Valuation Strip */}
       {valuation ? (
         <View style={[styles.valStrip, { backgroundColor: colors.surface, borderBottomColor: colors.border }]}>

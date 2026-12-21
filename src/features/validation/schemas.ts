@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isDisallowedCentralUpiId } from '@/services/upiService';
 
 export const loginSchema = z.object({
   email: z.string().trim().email('Enter a valid email address'),
@@ -73,6 +74,10 @@ export const businessSetupSchema = z.object({
     .refine(
       (v) => !v || /^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$/.test(v),
       'Enter a valid UPI ID (e.g. shopname@okicici)',
+    )
+    .refine(
+      (v) => !v || !isDisallowedCentralUpiId(v),
+      'Shared/central KarobarX UPI IDs are prohibited. Enter your own merchant UPI ID.',
     ),
   invoice_template: z.enum(['classic', 'modern', 'bold', 'minimal']).optional(),
   invoice_color: z.string().trim().optional(),

@@ -6,6 +6,7 @@ import { FlatList, Pressable, RefreshControl, StyleSheet, Text, View } from 'rea
 import { Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { ListSkeleton } from '@/components/ui/Skeleton';
 import { Spacing, Typography } from '@/constants/theme';
 import {
@@ -26,6 +27,7 @@ export default function NotificationsScreen() {
   const business = useAuthStore((s) => s.business);
   const showToast = useToastStore((s) => s.show);
   const [markingAll, setMarkingAll] = useState(false);
+  const routeGuard = useShopRouteGuard({ title: 'Notifications' });
 
   const {
     data: notifications = [],
@@ -35,8 +37,10 @@ export default function NotificationsScreen() {
   } = useQuery({
     queryKey: ['notifications', business?.id],
     queryFn: () => listNotifications(business!.id),
-    enabled: Boolean(business?.id),
+    enabled: Boolean(business?.id && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   const handleMarkSingleRead = async (item: AppNotification) => {
     if (!business || item.is_read) return;

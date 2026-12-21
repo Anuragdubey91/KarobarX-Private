@@ -2526,6 +2526,87 @@ export async function setCloudShopAccountStatus(params: {
   ]);
 }
 
+export interface CloudPlatformPaymentSettings {
+  id: string;
+  merchant_upi_id: string;
+  merchant_name: string;
+  is_active: boolean;
+  updated_at: string;
+}
+
+export async function fetchCloudPlatformPaymentSettings(): Promise<CloudPlatformPaymentSettings> {
+  const { supabase } = await requireCloudAdminActor(true);
+  const { data, error } = await supabase
+    .from('platform_payment_settings')
+    .select('id, merchant_upi_id, merchant_name, is_active, updated_at')
+    .eq('id', 'default')
+    .maybeSingle();
+
+  if (error) throw new Error(error.message || 'Unable to load platform UPI settings.');
+  return {
+    id: data?.id ? String(data.id) : 'default',
+    merchant_upi_id: data?.merchant_upi_id ? String(data.merchant_upi_id) : '9149155095@ibl',
+    merchant_name: data?.merchant_name ? String(data.merchant_name) : 'KarobarX Official',
+    is_active: data?.is_active !== false,
+    updated_at: data?.updated_at ? String(data.updated_at) : nowIso(),
+  };
+}
+
+export async function updateCloudPlatformPaymentSettings(params: {
+  merchantUpiId: string;
+  merchantName?: string;
+  reason?: string;
+}): Promise<CloudPlatformPaymentSettings> {
+  const cleanVpa = params.merchantUpiId.trim();
+  if (!/^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$/.test(cleanVpa)) {
+    throw new Error('Enter a valid merchant UPI ID (e.g. 9149155095@ibl).');
+  }
+  const cleanName = (params.merchantName ?? 'KarobarX Official').trim() || 'KarobarX Official';
+  const { supabase, admin } = await requireCloudAdminActor(true);
+
+  const { data: prevRow } = await supabase
+    .from('platform_payment_settings')
+    .select('merchant_upi_id')
+    .eq('id', 'default')
+    .maybeSingle();
+
+  const ts = nowIso();
+  const { error: updErr } = await supabase
+    .from('platform_payment_settings')
+    .upsert(
+      {
+        id: 'default',
+        merchant_upi_id: cleanVpa,
+        merchant_name: cleanName,
+        is_active: true,
+        updated_by: admin.userId,
+        updated_at: ts,
+      },
+      { onConflict: 'id' },
+    );
+  if (updErr) throw new Error(updErr.message || 'Failed to update platform UPI settings.');
+
+  const logRes = await supabase.from('admin_activity_logs').insert({
+    action: 'platform_upi_updated',
+    admin_id: admin.userId,
+    admin_label: admin.label,
+    target_type: 'pricing_plan',
+    target_id: 'platform_payment_settings',
+    previous_value: prevRow?.merchant_upi_id ? String(prevRow.merchant_upi_id) : null,
+    new_value: cleanVpa,
+    reason: params.reason?.trim() || 'Updated subscription merchant UPI ID',
+  });
+  assertWriteOk(logRes, 'Failed to write platform UPI audit log');
+
+  return {
+    id: 'default',
+    merchant_upi_id: cleanVpa,
+    merchant_name: cleanName,
+    is_active: true,
+    updated_at: ts,
+  };
+}
+
 export async function updateCloudPricingPlanPrice(params: {
   planId: string;
   newPriceInr: number;
@@ -2997,7 +3078,7 @@ export async function pullShopkeeperCloudEntitlement(shopId: string): Promise<bo
   if (!online) return false;
 
   const supabase = getSupabase();
-  if (!supabase) return false;
+  if (!supabase || typeof supabase.from !== 'function') return false;
   const { data: sess } = await supabase.auth.getSession();
   if (!sess?.session) return false;
 
@@ -3017,6 +3098,57 @@ export async function pullShopkeeperCloudEntitlement(shopId: string): Promise<bo
       licRes.data ? reconcileLicensesIntoSqlite(licRes.data as LicenseRecord[]) : Promise.resolve(),
       tktRes.data ? reconcileSupportTicketsIntoSqlite(tktRes.data as SupportTicketRecord[]) : Promise.resolve(),
     ]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pulls authoritative shop, registration, suspension/lock, and license entitlement
+ * for the authenticated shopkeeper by shopId, businessId, or ownerUserId (safe after reinstall).
+ */
+export async function pullShopkeeperCloudEntitlementForAccount(params: {
+  ownerUserId: string;
+  businessId?: string | null;
+  shopId?: string | null;
+}): Promise<boolean> {
+  if (!isSupabaseConfigured) return false;
+  let online = false;
+  try {
+    const net = await Network.getNetworkStateAsync();
+    online = Boolean(net.isConnected && net.isInternetReachable !== false);
+  } catch {
+    online = false;
+  }
+  if (!online) return false;
+
+  const supabase = getSupabase();
+  if (!supabase || typeof supabase.from !== 'function') return false;
+  const { data: sess } = await supabase.auth.getSession();
+  if (!sess?.session?.user) return false;
+
+  try {
+    const shopQuery = supabase.from('shops').select('*').eq('owner_user_id', params.ownerUserId);
+    const { data: ownerShops, error: shopErr } = await shopQuery.order('created_at', { ascending: false });
+    if (shopErr) return false;
+
+    const shops = (ownerShops ?? []) as ShopRecord[];
+    if (shops.length === 0 && params.shopId) {
+      return await pullShopkeeperCloudEntitlement(params.shopId);
+    }
+    if (shops.length === 0) return true;
+
+    await reconcileShopsIntoSqlite(shops);
+
+    const targetShop =
+      (params.shopId ? shops.find((s) => s.id === params.shopId) : undefined) ??
+      (params.businessId ? shops.find((s) => s.business_id === params.businessId) : undefined) ??
+      shops[0];
+
+    if (targetShop) {
+      await pullShopkeeperCloudEntitlement(targetShop.id);
+    }
     return true;
   } catch {
     return false;

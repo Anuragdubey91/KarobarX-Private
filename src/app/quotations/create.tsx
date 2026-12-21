@@ -8,8 +8,10 @@ import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { NumericDraftInput } from '@/components/ui/NumericDraftInput';
+import { PaidModuleGate, useShopEntitlementGuard } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
 import { SearchBar } from '@/components/ui/SearchBar';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { listCustomers } from '@/database/repositories/customerRepo';
 import { listProducts } from '@/database/repositories/productRepo';
@@ -26,6 +28,7 @@ import { roundQuantity } from '@/utils/quantity';
 
 export default function CreateQuotationScreen() {
   const { colors } = useAppTheme();
+  const { isLocked, isSuspended, canUsePaidModules } = useShopEntitlementGuard();
   const queryClient = useQueryClient();
   const business = useAuthStore((s) => s.business);
   const settings = useAuthStore((s) => s.businessSettings);
@@ -43,17 +46,21 @@ export default function CreateQuotationScreen() {
   const [validUntil, setValidUntil] = useState('');
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'quotations',
+    title: 'Quotations',
+  });
 
   const { data: products = [] } = useQuery({
     queryKey: ['products-quote', business?.id, search],
     queryFn: () => listProducts(business!.id, { search }),
-    enabled: Boolean(business?.id),
+    enabled: Boolean(business?.id && !routeGuard.blocked),
   });
 
   const { data: customers = [] } = useQuery({
     queryKey: ['customers-quote', business?.id],
     queryFn: () => listCustomers(business!.id),
-    enabled: Boolean(business?.id),
+    enabled: Boolean(business?.id && !routeGuard.blocked),
   });
 
   const totals = useMemo(
@@ -152,6 +159,12 @@ export default function CreateQuotationScreen() {
       setSaving(false);
     }
   };
+
+  if (routeGuard.blocked) return routeGuard.fallback;
+
+  if (isLocked || isSuspended || !canUsePaidModules) {
+    return <PaidModuleGate moduleTitle="Quotations" requiredPermission="quotations">{null}</PaidModuleGate>;
+  }
 
   return (
     <Screen title="New Quotation" showBack>

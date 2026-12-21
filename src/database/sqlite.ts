@@ -46,10 +46,36 @@ function getWebSingleton(): WebSqliteSingletonState {
   return g[WEB_SINGLETON_KEY];
 }
 
+interface TxnContextStore {
+  getStore(): SQLite.SQLiteDatabase | undefined;
+  run<T>(store: SQLite.SQLiteDatabase, fn: () => T): T;
+}
+
+function createTxnContextStore(): TxnContextStore | null {
+  try {
+    const proc = (globalThis as { process?: { getBuiltinModule?: (name: string) => unknown } }).process;
+    if (typeof proc?.getBuiltinModule === 'function') {
+      const mod = proc.getBuiltinModule('async_hooks') as {
+        AsyncLocalStorage?: new <T>() => {
+          getStore(): T | undefined;
+          run<R>(store: T, fn: () => R): R;
+        };
+      } | undefined;
+      if (mod?.AsyncLocalStorage) {
+        return new mod.AsyncLocalStorage<SQLite.SQLiteDatabase>();
+      }
+    }
+  } catch {
+    // Fallback cleanly when AsyncLocalStorage is unavailable (React Native Hermes / Browser)
+  }
+  return null;
+}
+
+const txnContextStore = createTxnContextStore();
+let syncActiveTxnDb: SQLite.SQLiteDatabase | null = null;
 let dbInstance: SQLite.SQLiteDatabase | null = null;
 let initPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 let writeQueue: Promise<unknown> = Promise.resolve();
-let activeTxnDb: SQLite.SQLiteDatabase | null = null;
 const inFlightTxKeys = new Map<string, Promise<unknown>>();
 
 function hasWebAuthRedirectInUrl(): boolean {
@@ -128,42 +154,37 @@ async function runPlatformTransaction<T>(
   db: SQLite.SQLiteDatabase,
   fn: (txn: SQLite.SQLiteDatabase) => Promise<T>,
 ): Promise<T> {
-  // Prevent nested BEGIN / duplicate transaction execution if already inside an active transaction
-  if (activeTxnDb) {
-    return fn(activeTxnDb);
+  // Reuse ONLY if strictly inside the same active async call chain (or synchronous frame),
+  // NEVER across unrelated concurrent callers awaiting on different async continuations.
+  const inheritedTxn = txnContextStore?.getStore() ?? syncActiveTxnDb;
+  if (inheritedTxn) {
+    return fn(inheritedTxn);
   }
+
+  const invokeWithContext = (txnDb: SQLite.SQLiteDatabase): Promise<T> => {
+    const exec = () => {
+      syncActiveTxnDb = txnDb;
+      try {
+        return fn(txnDb);
+      } finally {
+        syncActiveTxnDb = null;
+      }
+    };
+    return txnContextStore ? txnContextStore.run(txnDb, exec) : exec();
+  };
 
   let result!: T;
 
   if (Platform.OS === 'web') {
-    if (typeof db.isInTransactionSync === 'function' && db.isInTransactionSync()) {
-      activeTxnDb = db;
-      try {
-        return await fn(db);
-      } finally {
-        activeTxnDb = null;
-      }
-    }
-
     await db.withTransactionAsync(async () => {
-      activeTxnDb = db;
-      try {
-        result = await fn(db);
-      } finally {
-        activeTxnDb = null;
-      }
+      result = await invokeWithContext(db);
     });
     return result;
   }
 
   await db.withExclusiveTransactionAsync(async (txn) => {
     const txnDb = txn as unknown as SQLite.SQLiteDatabase;
-    activeTxnDb = txnDb;
-    try {
-      result = await fn(txnDb);
-    } finally {
-      activeTxnDb = null;
-    }
+    result = await invokeWithContext(txnDb);
   });
   return result;
 }
@@ -267,8 +288,9 @@ export async function withDbTransaction<T>(
   fn: (db: SQLite.SQLiteDatabase) => Promise<T>,
   options?: DbTransactionOptions,
 ): Promise<T> {
-  if (activeTxnDb) {
-    return fn(activeTxnDb);
+  const inheritedTxn = txnContextStore?.getStore() ?? syncActiveTxnDb;
+  if (inheritedTxn) {
+    return fn(inheritedTxn);
   }
 
   const dedupeKey = options?.dedupeKey;
@@ -300,6 +322,6 @@ export function __setTestDatabase(db: SQLite.SQLiteDatabase | null): void {
   webSingleton.dbInstance = db;
   webSingleton.initPromise = db ? Promise.resolve(db) : null;
   writeQueue = Promise.resolve();
-  activeTxnDb = null;
+  syncActiveTxnDb = null;
   inFlightTxKeys.clear();
 }

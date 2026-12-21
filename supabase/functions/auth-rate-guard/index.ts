@@ -4,6 +4,7 @@
 
 // @ts-nocheck
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { extractTrustedClientIp, parseJsonBodyWithLimit } from '../_shared/security.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -26,6 +27,12 @@ Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
+  if (req.method !== 'POST') {
+    return new Response(JSON.stringify({ error: 'Method not allowed.' }), {
+      status: 405,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
+  }
 
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL');
@@ -38,8 +45,16 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    const body = await req.json();
-    const action = typeof body?.action === 'string' ? body.action.trim() : '';
+    const bodyCheck = await parseJsonBodyWithLimit<{ action?: unknown; subject?: unknown }>(req, 8192);
+    if (!bodyCheck.ok) {
+      return new Response(JSON.stringify({ error: bodyCheck.error }), {
+        status: bodyCheck.status,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+
+    const body = bodyCheck.data;
+    const action = typeof body.action === 'string' ? body.action.trim() : '';
     const policy = ACTION_LIMITS[action];
     if (!policy) {
       return new Response(JSON.stringify({ error: 'Unsupported action.' }), {
@@ -48,9 +63,9 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    const callerIp = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
+    const callerIp = extractTrustedClientIp(req.headers);
     const rawSubject =
-      typeof body?.subject === 'string'
+      typeof body.subject === 'string'
         ? body.subject.trim().toLowerCase().replace(/[^a-z0-9@._+-]/g, '').slice(0, 64)
         : '';
 
@@ -65,6 +80,7 @@ Deno.serve(async (req: Request) => {
         });
       }
       const userClient = createClient(supabaseUrl, supabaseAnonKey, {
+        db: { schema: 'public' },
         global: { headers: { Authorization: authHeader } },
       });
       const { data: userData, error: userErr } = await userClient.auth.getUser();
@@ -74,10 +90,13 @@ Deno.serve(async (req: Request) => {
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         });
       }
-      subject = `${userData.user.id}:${callerIp}`.slice(0, 120);
+      // Key authenticated abuse limits solely by user UUID so IP rotation/header variation cannot bypass
+      subject = userData.user.id.slice(0, 120);
     }
 
-    const serviceClient = createClient(supabaseUrl, serviceRoleKey);
+    const serviceClient = createClient(supabaseUrl, serviceRoleKey, {
+      db: { schema: 'public' },
+    });
     const { data, error } = await serviceClient.rpc('check_and_consume_rate_limit', {
       p_action: action,
       p_subject: subject,

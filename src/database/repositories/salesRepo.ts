@@ -6,6 +6,8 @@ import {
 } from '@/database/repositories/notificationsRepo';
 import { enqueueOutbox } from '@/database/repositories/syncRepo';
 import { addMoney, roundMoney, subtractMoney } from '@/features/finance/money';
+import { assertActiveSubscriptionEntitlement } from '@/services/entitlementGuard';
+import { assertStaffPermission } from '@/services/staffPermissionGuard';
 import {
   calculatePosTotals,
   calculateSplitPayments,
@@ -205,6 +207,14 @@ export async function createSaleInTxn(
   txn: SQLite.SQLiteDatabase,
   input: CreateSaleInput,
 ): Promise<SaleDetails> {
+  assertActiveSubscriptionEntitlement('billing and creating invoices');
+  assertStaffPermission('pos', 'creating bills and invoices');
+  if (
+    (input.billDiscountValue ?? 0) > 0 ||
+    input.items.some((item) => (item.discountAmount ?? 0) > 0)
+  ) {
+    assertStaffPermission('discounts', 'applying discounts on invoices');
+  }
   if (input.items.length === 0) {
     throw new Error('Add at least one item to create a bill.');
   }
@@ -321,12 +331,21 @@ export async function createSaleInTxn(
     throw new Error('Select a customer for credit or partial payment bills.');
   }
 
-  // Validate quantities and stock
+  // Validate quantities and aggregated stock per productId (prevents split duplicate lines from bypassing stock check)
+  const requestedByProductId = new Map<string, { qty: number; productName: string }>();
   for (const line of baseTotals.lines) {
     if (!Number.isFinite(line.quantity) || line.quantity <= 0) {
       throw new Error(`Enter a valid quantity (> 0) for "${line.productName}".`);
     }
     if (!line.productId || !line.productId.trim()) continue;
+    const prev = requestedByProductId.get(line.productId);
+    requestedByProductId.set(line.productId, {
+      qty: Number(((prev?.qty ?? 0) + line.quantity).toFixed(3)),
+      productName: prev?.productName ?? line.productName,
+    });
+  }
+
+  for (const [productId, reqInfo] of requestedByProductId.entries()) {
     const prod = await txn.getFirstAsync<{
       id: string;
       name: string;
@@ -334,16 +353,16 @@ export async function createSaleInTxn(
       current_stock: number;
     }>(
       'SELECT id, name, unit, current_stock FROM products WHERE id = ? AND business_id = ? AND deleted_at IS NULL',
-      line.productId,
+      productId,
       input.businessId,
     );
     if (!prod) {
-      throw new Error(`Product "${line.productName}" is no longer available.`);
+      throw new Error(`Product "${reqInfo.productName}" is no longer available.`);
     }
-    const nextStock = Number((prod.current_stock - line.quantity).toFixed(3));
+    const nextStock = Number((prod.current_stock - reqInfo.qty).toFixed(3));
     if (!allowNegativeStock && nextStock < 0) {
       throw new Error(
-        `Insufficient stock for ${prod.name}. Available: ${prod.current_stock} ${prod.unit}, Requested: ${line.quantity}`,
+        `Insufficient stock for ${prod.name}. Available: ${prod.current_stock} ${prod.unit}, Requested: ${reqInfo.qty}`,
       );
     }
   }
@@ -856,6 +875,8 @@ export interface EditSaleInput {
  * - Writes an immutable `sale_audit_logs` snapshot of before/after values.
  */
 export async function editSale(input: EditSaleInput): Promise<SaleDetails> {
+  assertActiveSubscriptionEntitlement('editing invoices');
+  assertStaffPermission('edit_invoice', 'editing invoices');
   if (input.items.length === 0) {
     throw new Error('Invoice must contain at least one item.');
   }
@@ -899,6 +920,19 @@ export async function editSale(input: EditSaleInput): Promise<SaleDetails> {
           now,
           oldItem.product_id,
         );
+        await enqueueOutbox(txn, {
+          businessId: input.businessId,
+          tableName: 'products',
+          recordId: oldItem.product_id,
+          operation: 'upsert',
+          payload: {
+            ...prod,
+            current_stock: nextStock,
+            is_active: Boolean(prod.is_active),
+            updated_at: now,
+            sync_status: undefined,
+          },
+        });
         const movId = generateId();
         const movIdem = `mov:edit-rev:${existingRow.id}:${oldItem.id}:${now}`;
         await txn.runAsync(
@@ -918,10 +952,41 @@ export async function editSale(input: EditSaleInput): Promise<SaleDetails> {
           now,
           now,
         );
+        await enqueueOutbox(txn, {
+          businessId: input.businessId,
+          tableName: 'inventory_movements',
+          recordId: movId,
+          operation: 'upsert',
+          idempotencyKey: movIdem,
+          payload: {
+            id: movId,
+            business_id: input.businessId,
+            product_id: oldItem.product_id,
+            movement_type: 'adjustment_in',
+            quantity_delta: oldItem.quantity,
+            stock_after: nextStock,
+            unit_cost: oldItem.purchase_cost,
+            reference_type: 'sale_edit',
+            reference_id: existingRow.id,
+            notes: `Edit reversal on ${existingRow.invoice_number}`,
+            idempotency_key: movIdem,
+            created_at: now,
+            updated_at: now,
+          },
+        });
       }
     }
 
-    // 2. Compute new totals keeping paid_amount fixed
+    const pendingUpiRow = await txn.getFirstAsync<{ pending_sum: number }>(
+      `SELECT COALESCE(SUM(amount), 0) as pending_sum
+       FROM sale_payments
+       WHERE sale_id = ? AND business_id = ? AND payment_method = 'upi' AND verification_status = 'pending' AND amount > 0`,
+      existingRow.id,
+      input.businessId,
+    );
+    const pendingUpiSum = roundMoney(Number(pendingUpiRow?.pending_sum ?? 0));
+
+    // 2. Compute new totals keeping paid_amount clamped cleanly to new total
     const newTotals = calculatePosTotals({
       items: input.items,
       gstEnabled: input.gstEnabled,
@@ -929,13 +994,31 @@ export async function editSale(input: EditSaleInput): Promise<SaleDetails> {
       billDiscountValue: input.billDiscountValue,
       paidAmount: existingRow.paid_amount,
     });
+    const overpaidDelta = Math.max(0, subtractMoney(existingRow.paid_amount, newTotals.totalAmount));
+    const genuineCreditDueNew = Math.max(0, subtractMoney(newTotals.dueAmount, pendingUpiSum));
+    const genuineCreditDueOld = Math.max(0, subtractMoney(existingRow.due_amount, pendingUpiSum));
 
-    if (newTotals.dueAmount > 0 && !existingRow.customer_id) {
+    if (genuineCreditDueNew > 0 && !existingRow.customer_id) {
       throw new Error('Cannot increase total above paid amount on a walk-in bill without a customer.');
     }
 
-    // 3. Validate and deduct updated stock
+    // 3. Delete old items locally AND enqueue cloud deletes, then validate & deduct updated stock
     await txn.runAsync('DELETE FROM sale_items WHERE sale_id = ?', existingRow.id);
+    for (const oldItem of oldItems) {
+      await enqueueOutbox(txn, {
+        businessId: input.businessId,
+        tableName: 'sale_items',
+        recordId: oldItem.id,
+        operation: 'delete',
+        idempotencyKey: `del:sale_item:${oldItem.id}:${now}`,
+        payload: {
+          id: oldItem.id,
+          business_id: input.businessId,
+          sale_id: existingRow.id,
+          updated_at: now,
+        },
+      });
+    }
 
     const newItems: SaleItem[] = [];
     for (const line of newTotals.lines) {
@@ -1044,10 +1127,32 @@ export async function editSale(input: EditSaleInput): Promise<SaleDetails> {
         now,
         now,
       );
+      await enqueueOutbox(txn, {
+        businessId: input.businessId,
+        tableName: 'inventory_movements',
+        recordId: movId,
+        operation: 'upsert',
+        idempotencyKey: movIdem,
+        payload: {
+          id: movId,
+          business_id: input.businessId,
+          product_id: line.productId,
+          movement_type: 'adjustment_out',
+          quantity_delta: -line.quantity,
+          stock_after: nextStock,
+          unit_cost: line.purchaseCost,
+          reference_type: 'sale_edit',
+          reference_id: existingRow.id,
+          notes: `Edited invoice ${existingRow.invoice_number}`,
+          idempotency_key: movIdem,
+          created_at: now,
+          updated_at: now,
+        },
+      });
     }
 
     // 4. Reconcile customer due delta with an immutable adjustment ledger entry
-    const dueDelta = subtractMoney(newTotals.dueAmount, existingRow.due_amount);
+    const dueDelta = subtractMoney(genuineCreditDueNew, genuineCreditDueOld);
     if (Math.abs(dueDelta) > 0 && existingRow.customer_id) {
       const cust = await txn.getFirstAsync<Record<string, unknown>>(
         'SELECT * FROM customers WHERE id = ?',
@@ -1073,6 +1178,7 @@ export async function editSale(input: EditSaleInput): Promise<SaleDetails> {
         const ledgerIdem = `cledger:edit:${existingRow.id}:${now}`;
         const direction = dueDelta > 0 ? 'debit' : 'credit';
         const absDelta = Math.abs(dueDelta);
+        const adjNote = `Invoice ${existingRow.invoice_number} edit adjustment (${input.editReason})`;
         await txn.runAsync(
           `INSERT INTO customer_ledger (
             id, business_id, customer_id, entry_type, direction, amount, balance_after,
@@ -1087,11 +1193,35 @@ export async function editSale(input: EditSaleInput): Promise<SaleDetails> {
           nextBalance,
           existingRow.id,
           now,
-          `Invoice ${existingRow.invoice_number} edit adjustment (${input.editReason})`,
+          adjNote,
           ledgerIdem,
           now,
           now,
         );
+        await enqueueOutbox(txn, {
+          businessId: input.businessId,
+          tableName: 'customer_ledger',
+          recordId: ledgerId,
+          operation: 'upsert',
+          idempotencyKey: ledgerIdem,
+          payload: {
+            id: ledgerId,
+            business_id: input.businessId,
+            customer_id: existingRow.customer_id,
+            entry_type: 'adjustment',
+            direction,
+            amount: absDelta,
+            balance_after: nextBalance,
+            payment_method: null,
+            reference_type: 'sale',
+            reference_id: existingRow.id,
+            entry_date: now,
+            notes: adjNote,
+            idempotency_key: ledgerIdem,
+            created_at: now,
+            updated_at: now,
+          },
+        });
       }
     }
 
@@ -1101,7 +1231,7 @@ export async function editSale(input: EditSaleInput): Promise<SaleDetails> {
     await txn.runAsync(
       `UPDATE sales SET
         is_gst_invoice = ?, subtotal = ?, discount_amount = ?, tax_amount = ?,
-        total_amount = ?, due_amount = ?, payment_status = ?, notes = ?,
+        total_amount = ?, paid_amount = ?, due_amount = ?, payment_status = ?, notes = ?,
         edited_at = ?, edit_count = ?, updated_at = ?, sync_status = 'pending'
        WHERE id = ?`,
       input.gstEnabled ? 1 : 0,
@@ -1109,6 +1239,7 @@ export async function editSale(input: EditSaleInput): Promise<SaleDetails> {
       newTotals.totalDiscount,
       newTotals.taxAmount,
       newTotals.totalAmount,
+      newTotals.paidAmount,
       newTotals.dueAmount,
       newTotals.paymentStatus,
       nextNotes,
@@ -1140,7 +1271,7 @@ export async function editSale(input: EditSaleInput): Promise<SaleDetails> {
       staffName: input.staffName,
       previousTotal: existingRow.total_amount,
       newTotal: updatedSale.total_amount,
-      summary: `Edited ${updatedSale.invoice_number}: ${input.editReason} (${existingRow.total_amount.toFixed(2)} -> ${updatedSale.total_amount.toFixed(2)})`,
+      summary: `Edited ${updatedSale.invoice_number}: ${input.editReason} (${existingRow.total_amount.toFixed(2)} -> ${updatedSale.total_amount.toFixed(2)})${overpaidDelta > 0 ? ` | Paid clamped by ${overpaidDelta.toFixed(2)}` : ''}`,
       details: {
         reason: input.editReason,
         previousItems: oldItems.map((i) => ({ name: i.product_name, qty: i.quantity, total: i.line_total })),
@@ -1170,6 +1301,8 @@ export async function reverseSale(params: {
   staffId?: string | null;
   staffName?: string | null;
 }): Promise<void> {
+  assertActiveSubscriptionEntitlement('returning or cancelling invoices');
+  assertStaffPermission('cancel_bill', 'returning or cancelling invoices');
   const now = nowIso();
   await withDbTransaction(async (txn) => {
     const sale = await txn.getFirstAsync<RawSaleRow>(
@@ -1256,13 +1389,40 @@ export async function reverseSale(params: {
       }
     }
 
-    if (sale.due_amount > 0 && sale.customer_id) {
+    // Void any unverified pending UPI legs BEFORE computing credit reversal so pending UPI never reverses unrelated customer balance
+    const pendingPayments = await txn.getAllAsync<SalePayment>(
+      `SELECT * FROM sale_payments
+       WHERE sale_id = ? AND business_id = ? AND payment_method = 'upi' AND verification_status = 'pending' AND amount > 0`,
+      sale.id,
+      params.businessId,
+    );
+    let pendingUpiSum = 0;
+    for (const p of pendingPayments) {
+      pendingUpiSum = addMoney(pendingUpiSum, p.amount);
+      const voidNote = `Voided on bill ${params.targetStatus}`;
+      await txn.runAsync(
+        `UPDATE sale_payments SET amount = 0, notes = ?, updated_at = ?, sync_status = 'pending' WHERE id = ?`,
+        voidNote,
+        now,
+        p.id,
+      );
+      await enqueueOutbox(txn, {
+        businessId: params.businessId,
+        tableName: 'sale_payments',
+        recordId: p.id,
+        operation: 'upsert',
+        payload: { ...p, amount: 0, notes: voidNote, updated_at: now, sync_status: undefined },
+      });
+    }
+
+    const creditDueToReverse = Math.max(0, subtractMoney(sale.due_amount, pendingUpiSum));
+    if (creditDueToReverse > 0 && sale.customer_id) {
       const cust = await txn.getFirstAsync<Record<string, unknown>>(
         'SELECT * FROM customers WHERE id = ?',
         sale.customer_id,
       );
       if (cust) {
-        const nextBalance = subtractMoney(Number(cust.current_balance ?? 0), sale.due_amount);
+        const nextBalance = subtractMoney(Number(cust.current_balance ?? 0), creditDueToReverse);
         await txn.runAsync(
           `UPDATE customers SET current_balance = ?, updated_at = ?, sync_status = 'pending' WHERE id = ?`,
           nextBalance,
@@ -1288,7 +1448,7 @@ export async function reverseSale(params: {
           ledgerId,
           params.businessId,
           sale.customer_id,
-          sale.due_amount,
+          creditDueToReverse,
           nextBalance,
           sale.id,
           now,
@@ -1309,7 +1469,7 @@ export async function reverseSale(params: {
             customer_id: sale.customer_id,
             entry_type: 'return',
             direction: 'credit',
-            amount: sale.due_amount,
+            amount: creditDueToReverse,
             balance_after: nextBalance,
             payment_method: null,
             reference_type: 'sale',
@@ -1376,6 +1536,8 @@ export async function recordSalePayment(params: {
   staffId?: string | null;
   staffName?: string | null;
 }): Promise<void> {
+  assertActiveSubscriptionEntitlement('recording invoice payments');
+  assertStaffPermission('pos', 'recording invoice payments');
   if (params.amount <= 0) throw new Error('Payment amount must be positive');
   const now = nowIso();
   const verStatus =
@@ -1618,6 +1780,8 @@ export async function reconcilePendingUpiPayment(params: {
   staffId?: string | null;
   staffName?: string | null;
 }): Promise<void> {
+  assertActiveSubscriptionEntitlement('reconciling pending UPI payments');
+  assertStaffPermission('pos', 'reconciling pending UPI payments');
   const now = nowIso();
   const cleanUtr = params.utrReference?.trim() ?? '';
   if (params.action === 'gateway_verify' && cleanUtr.length < 4) {
@@ -1651,6 +1815,9 @@ export async function reconcilePendingUpiPayment(params: {
     }
 
     if (params.action === 'cancel_pending') {
+      if (payment.amount <= 0) {
+        throw new Error('This pending UPI payment attempt has already been cancelled.');
+      }
       const cancelNote = params.notes?.trim() || 'Pending UPI cancelled — not received in bank';
       await txn.runAsync(
         `UPDATE sale_payments SET amount = 0, notes = ?, updated_at = ?, sync_status = 'pending' WHERE id = ?`,
@@ -1774,10 +1941,15 @@ export async function reconcilePendingUpiPayment(params: {
         ? `Gateway verified UPI (${utr})`
         : `Manually Verified by Shopkeeper${utr ? ` (UTR: ${utr})` : ''}`;
 
+    const originalPendingAmt = roundMoney(payment.amount);
+    if (originalPendingAmt <= 0) {
+      throw new Error('Cancelled pending UPI payment cannot be verified.');
+    }
+
     const requestedAmt =
       params.confirmedAmount !== undefined && Number.isFinite(params.confirmedAmount)
         ? roundMoney(params.confirmedAmount)
-        : roundMoney(payment.amount);
+        : originalPendingAmt;
     if (requestedAmt <= 0) {
       throw new Error('Verified payment amount must be greater than zero.');
     }
@@ -1844,27 +2016,138 @@ export async function reconcilePendingUpiPayment(params: {
       },
     });
 
-    if (sale.customer_id) {
+    const shortfall = Math.max(0, subtractMoney(originalPendingAmt, applyAmt));
+    const excessCreditPaid = Math.max(0, subtractMoney(applyAmt, originalPendingAmt));
+
+    if (sale.customer_id && (shortfall > 0 || excessCreditPaid > 0)) {
       const cust = await txn.getFirstAsync<Record<string, unknown>>(
         'SELECT * FROM customers WHERE id = ?',
         sale.customer_id,
       );
-      if (cust && Number(cust.current_balance ?? 0) > 0) {
-        const reduceAmt = Math.min(Number(cust.current_balance ?? 0), applyAmt);
-        const nextBal = subtractMoney(Number(cust.current_balance ?? 0), reduceAmt);
-        await txn.runAsync(
-          `UPDATE customers SET current_balance = ?, updated_at = ?, sync_status = 'pending' WHERE id = ?`,
-          nextBal,
-          now,
-          sale.customer_id,
-        );
-        await enqueueOutbox(txn, {
-          businessId: params.businessId,
-          tableName: 'customers',
-          recordId: sale.customer_id,
-          operation: 'upsert',
-          payload: { ...cust, current_balance: nextBal, updated_at: now, sync_status: undefined },
-        });
+      if (cust) {
+        const curBal = Number(cust.current_balance ?? 0);
+        if (shortfall > 0) {
+          const nextBal = addMoney(curBal, shortfall);
+          await txn.runAsync(
+            `UPDATE customers SET current_balance = ?, updated_at = ?, sync_status = 'pending' WHERE id = ?`,
+            nextBal,
+            now,
+            sale.customer_id,
+          );
+          await enqueueOutbox(txn, {
+            businessId: params.businessId,
+            tableName: 'customers',
+            recordId: sale.customer_id,
+            operation: 'upsert',
+            payload: { ...cust, current_balance: nextBal, updated_at: now, sync_status: undefined },
+          });
+          const ledgerId = generateId();
+          const ledgerIdem = `cledger:upishort:${payment.id}`;
+          const note = `Shortfall on pending UPI for ${sale.invoice_number}`;
+          await txn.runAsync(
+            `INSERT INTO customer_ledger (
+              id, business_id, customer_id, entry_type, direction, amount, balance_after,
+              payment_method, reference_type, reference_id, entry_date, notes,
+              idempotency_key, created_at, updated_at, sync_status
+            ) VALUES (?, ?, ?, 'adjustment', 'debit', ?, ?, 'credit', 'sale', ?, ?, ?, ?, ?, ?, 'pending')`,
+            ledgerId,
+            params.businessId,
+            sale.customer_id,
+            shortfall,
+            nextBal,
+            sale.id,
+            now,
+            note,
+            ledgerIdem,
+            now,
+            now,
+          );
+          await enqueueOutbox(txn, {
+            businessId: params.businessId,
+            tableName: 'customer_ledger',
+            recordId: ledgerId,
+            operation: 'upsert',
+            idempotencyKey: ledgerIdem,
+            payload: {
+              id: ledgerId,
+              business_id: params.businessId,
+              customer_id: sale.customer_id,
+              entry_type: 'adjustment',
+              direction: 'debit',
+              amount: shortfall,
+              balance_after: nextBal,
+              payment_method: 'credit',
+              reference_type: 'sale',
+              reference_id: sale.id,
+              entry_date: now,
+              notes: note,
+              idempotency_key: ledgerIdem,
+              created_at: now,
+              updated_at: now,
+            },
+          });
+        } else if (excessCreditPaid > 0 && curBal > 0) {
+          const reduceAmt = Math.min(curBal, excessCreditPaid);
+          const nextBal = subtractMoney(curBal, reduceAmt);
+          await txn.runAsync(
+            `UPDATE customers SET current_balance = ?, updated_at = ?, sync_status = 'pending' WHERE id = ?`,
+            nextBal,
+            now,
+            sale.customer_id,
+          );
+          await enqueueOutbox(txn, {
+            businessId: params.businessId,
+            tableName: 'customers',
+            recordId: sale.customer_id,
+            operation: 'upsert',
+            payload: { ...cust, current_balance: nextBal, updated_at: now, sync_status: undefined },
+          });
+          const ledgerId = generateId();
+          const ledgerIdem = `cledger:upiexcess:${payment.id}`;
+          const note = `Excess UPI applied to Udhaar on ${sale.invoice_number}`;
+          await txn.runAsync(
+            `INSERT INTO customer_ledger (
+              id, business_id, customer_id, entry_type, direction, amount, balance_after,
+              payment_method, reference_type, reference_id, entry_date, notes,
+              idempotency_key, created_at, updated_at, sync_status
+            ) VALUES (?, ?, ?, 'payment', 'credit', ?, ?, 'upi', 'sale', ?, ?, ?, ?, ?, ?, 'pending')`,
+            ledgerId,
+            params.businessId,
+            sale.customer_id,
+            reduceAmt,
+            nextBal,
+            sale.id,
+            now,
+            note,
+            ledgerIdem,
+            now,
+            now,
+          );
+          await enqueueOutbox(txn, {
+            businessId: params.businessId,
+            tableName: 'customer_ledger',
+            recordId: ledgerId,
+            operation: 'upsert',
+            idempotencyKey: ledgerIdem,
+            payload: {
+              id: ledgerId,
+              business_id: params.businessId,
+              customer_id: sale.customer_id,
+              entry_type: 'payment',
+              direction: 'credit',
+              amount: reduceAmt,
+              balance_after: nextBal,
+              payment_method: 'upi',
+              reference_type: 'sale',
+              reference_id: sale.id,
+              entry_date: now,
+              notes: note,
+              idempotency_key: ledgerIdem,
+              created_at: now,
+              updated_at: now,
+            },
+          });
+        }
       }
     }
 

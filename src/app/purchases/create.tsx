@@ -8,8 +8,10 @@ import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { NumericDraftInput } from '@/components/ui/NumericDraftInput';
+import { PaidModuleGate, useShopEntitlementGuard } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
 import { SearchBar } from '@/components/ui/SearchBar';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { listProducts } from '@/database/repositories/productRepo';
 import { createPurchase, type PurchaseCartItemInput } from '@/database/repositories/purchaseRepo';
@@ -25,6 +27,7 @@ import type { PaymentMethod, Product, Supplier } from '@/types/database';
 
 export default function CreatePurchaseScreen() {
   const { colors } = useAppTheme();
+  const { isLocked, isSuspended, canUsePaidModules } = useShopEntitlementGuard();
   const queryClient = useQueryClient();
   const business = useAuthStore((s) => s.business);
   const showToast = useToastStore((s) => s.show);
@@ -45,6 +48,10 @@ export default function CreatePurchaseScreen() {
   const [searchText, setSearchText] = useState('');
   const [saving, setSaving] = useState(false);
   const [invalidQtyIds, setInvalidQtyIds] = useState<Record<string, boolean>>({});
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'purchases',
+    title: 'Purchases',
+  });
 
   const { data: suppliers = [] } = useQuery({
     queryKey: ['suppliers', business?.id, searchText],
@@ -137,6 +144,12 @@ export default function CreatePurchaseScreen() {
       setSaving(false);
     }
   };
+
+  if (routeGuard.blocked) return routeGuard.fallback;
+
+  if (isLocked || isSuspended || !canUsePaidModules) {
+    return <PaidModuleGate moduleTitle="Purchases" requiredPermission="purchases">{null}</PaidModuleGate>;
+  }
 
   return (
     <Screen title="New Purchase" showBack>

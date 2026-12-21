@@ -20,6 +20,7 @@ import React, { useEffect, useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SalesChart } from '@/components/charts/SalesChart';
 import { Badge, Card } from '@/components/ui/Card';
+import { SubscriptionStatusBanner } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { SyncStatusPill } from '@/components/ui/SyncStatusPill';
@@ -34,7 +35,13 @@ import { formatCompactMoney, formatMoney } from '@/features/finance/money';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import { useTranslation } from '@/localization/i18n';
 import { refreshSyncCounters } from '@/services/syncEngine';
+import {
+  checkStaffPermission,
+  getRequiredPermissionForRoute,
+} from '@/services/staffPermissionGuard';
 import { useAuthStore } from '@/stores/authStore';
+import { useToastStore } from '@/stores/toastStore';
+import type { StaffPermissions } from '@/types/database';
 import { formatShortDate } from '@/utils/date';
 
 export default function DashboardScreen() {
@@ -42,10 +49,20 @@ export default function DashboardScreen() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const business = useAuthStore((s) => s.business);
+  const activeStaff = useAuthStore((s) => s.activeStaff);
   const hasPermission = useAuthStore((s) => s.hasPermission);
+  const showToast = useToastStore((s) => s.show);
   const canViewProfit = hasPermission('reports');
   const currency = business?.currency ?? 'INR';
   const [voiceNavOpen, setVoiceNavOpen] = useState(false);
+
+  const navigateWithPermission = (route: string, perm?: keyof StaffPermissions) => {
+    if (perm && !hasPermission(perm)) {
+      showToast('error', `Access restricted for ${activeStaff?.role ?? 'staff'} role`);
+      return;
+    }
+    router.push(route as never);
+  };
 
   const {
     data: summary,
@@ -125,31 +142,32 @@ export default function DashboardScreen() {
         contentContainerStyle={styles.scroll}
         refreshControl={<RefreshControl refreshing={isRefetching} onRefresh={() => { void refetch(); }} />}
       >
+        <SubscriptionStatusBanner />
         {/* Quick Actions */}
         <View style={styles.quickRow}>
           <QuickAction
             label={t('newBill')}
             icon={<ReceiptText size={18} color={colors.primary} />}
             bg={colors.primarySoft}
-            onPress={() => router.push('/(tabs)/pos')}
+            onPress={() => navigateWithPermission('/(tabs)/pos', 'pos')}
           />
           <QuickAction
             label={t('addProduct')}
             icon={<PackagePlus size={18} color={colors.success} />}
             bg={colors.successSoft}
-            onPress={() => router.push('/products/form')}
+            onPress={() => navigateWithPermission('/products/form', 'inventory')}
           />
           <QuickAction
             label={t('newPurchase')}
             icon={<ShoppingBag size={18} color={colors.info} />}
             bg={colors.infoSoft}
-            onPress={() => router.push('/purchases/create')}
+            onPress={() => navigateWithPermission('/purchases/create', 'purchases')}
           />
           <QuickAction
             label={t('addExpense')}
             icon={<PlusCircle size={18} color={colors.warning} />}
             bg={colors.warningSoft}
-            onPress={() => router.push('/expenses/form')}
+            onPress={() => navigateWithPermission('/expenses/form', 'reports')}
           />
         </View>
 
@@ -243,25 +261,37 @@ export default function DashboardScreen() {
                 label={t('customerReceivable')}
                 value={formatMoney(summary.pendingCustomerPayments, currency)}
                 icon={<ArrowDownLeft size={15} color={colors.success} />}
-                onPress={() => router.push('/(tabs)/khata')}
+                onPress={() => navigateWithPermission('/(tabs)/khata', 'khata')}
               />
               <MetricTile
                 label={t('supplierPayable')}
-                value={formatMoney(summary.pendingSupplierPayments, currency)}
+                value={
+                  hasPermission('purchases')
+                    ? formatMoney(summary.pendingSupplierPayments, currency)
+                    : 'Restricted'
+                }
                 icon={<ArrowUpRight size={15} color={colors.danger} />}
-                onPress={() => router.push('/(tabs)/khata')}
+                onPress={() => navigateWithPermission('/(tabs)/khata', 'purchases')}
               />
               <MetricTile
                 label={t('totalExpenses')}
-                value={formatMoney(summary.totalExpenses, currency)}
+                value={
+                  canViewProfit
+                    ? formatMoney(summary.totalExpenses, currency)
+                    : 'Restricted'
+                }
                 icon={<Wallet size={15} color={colors.warning} />}
-                onPress={() => router.push('/expenses')}
+                onPress={() => navigateWithPermission('/expenses', 'reports')}
               />
               <MetricTile
                 label={t('totalPurchases')}
-                value={formatMoney(summary.totalPurchases, currency)}
+                value={
+                  hasPermission('purchases')
+                    ? formatMoney(summary.totalPurchases, currency)
+                    : 'Restricted'
+                }
                 icon={<ShoppingBag size={15} color={colors.info} />}
-                onPress={() => router.push('/purchases')}
+                onPress={() => navigateWithPermission('/purchases', 'purchases')}
               />
               <MetricTile
                 label={t('totalProducts')}
@@ -288,7 +318,7 @@ export default function DashboardScreen() {
                 <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
                   {t('salesTrend')}
                 </Text>
-                <Pressable onPress={() => router.push('/reports')}>
+                <Pressable onPress={() => navigateWithPermission('/reports', 'reports')}>
                   <Text style={{ fontSize: 12, fontWeight: '600', color: colors.primary }}>
                     Full Report
                   </Text>
@@ -323,8 +353,8 @@ export default function DashboardScreen() {
                 <View style={[styles.dividerV, { backgroundColor: colors.border }]} />
                 <View style={styles.monthCol}>
                   <Text style={[styles.monthLabel, { color: colors.textMuted }]}>Expenses</Text>
-                  <Text style={[styles.monthVal, { color: colors.warning }]}>
-                    {formatMoney(summary.monthlyExpenses, currency)}
+                  <Text style={[styles.monthVal, { color: canViewProfit ? colors.warning : colors.textMuted }]}>
+                    {canViewProfit ? formatMoney(summary.monthlyExpenses, currency) : 'Restricted'}
                   </Text>
                 </View>
                 <View style={[styles.dividerV, { backgroundColor: colors.border }]} />
@@ -333,10 +363,16 @@ export default function DashboardScreen() {
                   <Text
                     style={[
                       styles.monthVal,
-                      { color: summary.monthlyProfit >= 0 ? colors.success : colors.danger },
+                      {
+                        color: !canViewProfit
+                          ? colors.textMuted
+                          : summary.monthlyProfit >= 0
+                            ? colors.success
+                            : colors.danger,
+                      },
                     ]}
                   >
-                    {formatMoney(summary.monthlyProfit, currency)}
+                    {canViewProfit ? formatMoney(summary.monthlyProfit, currency) : 'Restricted'}
                   </Text>
                 </View>
               </View>
@@ -364,9 +400,9 @@ export default function DashboardScreen() {
                   <Pressable
                     key={`${tx.kind}-${tx.id}`}
                     onPress={() => {
-                      if (tx.kind === 'sale') router.push(`/sales/${tx.id}`);
-                      else if (tx.kind === 'purchase') router.push(`/purchases/${tx.id}`);
-                      else router.push('/expenses');
+                      if (tx.kind === 'sale') navigateWithPermission(`/sales/${tx.id}`, 'pos');
+                      else if (tx.kind === 'purchase') navigateWithPermission(`/purchases/${tx.id}`, 'purchases');
+                      else navigateWithPermission('/expenses', 'reports');
                     }}
                     style={[
                       styles.txRow,
@@ -425,9 +461,13 @@ export default function DashboardScreen() {
         title="Voice Navigation"
         onClose={() => setVoiceNavOpen(false)}
         onConfirm={({ navTarget }) => {
-          if (navTarget) {
-            router.push(navTarget.route);
+          if (!navTarget) return;
+          const reqPerm = getRequiredPermissionForRoute(navTarget.route);
+          if (reqPerm && !checkStaffPermission(reqPerm)) {
+            showToast('error', `Access restricted for ${activeStaff?.role ?? 'staff'} role`);
+            return;
           }
+          router.push(navTarget.route);
         }}
       />
     </Screen>

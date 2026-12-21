@@ -1,10 +1,13 @@
+import * as Network from 'expo-network';
 import { getDatabase } from '@/database/sqlite';
+import { isSupabaseConfigured, SUPABASE_ANON_KEY, SUPABASE_URL } from '@/services/supabase';
 import { generateId, nowIso } from '@/utils/id';
 
 export type RateLimitAction =
   | 'auth_login'
   | 'password_reset'
   | 'staff_pin'
+  | 'owner_unlock'
   | 'admin_login'
   | 'registration'
   | 'payment_order'
@@ -21,6 +24,7 @@ export const RATE_LIMIT_POLICIES: Record<RateLimitAction, RateLimitPolicy> = {
   auth_login: { maxAttempts: 6, windowMs: 10 * 60 * 1000, blockMs: 3 * 60 * 1000 },
   password_reset: { maxAttempts: 4, windowMs: 15 * 60 * 1000, blockMs: 5 * 60 * 1000 },
   staff_pin: { maxAttempts: 5, windowMs: 5 * 60 * 1000, blockMs: 2 * 60 * 1000 },
+  owner_unlock: { maxAttempts: 5, windowMs: 5 * 60 * 1000, blockMs: 2 * 60 * 1000 },
   admin_login: { maxAttempts: 5, windowMs: 10 * 60 * 1000, blockMs: 5 * 60 * 1000 },
   registration: { maxAttempts: 5, windowMs: 30 * 60 * 1000, blockMs: 5 * 60 * 1000 },
   payment_order: { maxAttempts: 10, windowMs: 10 * 60 * 1000, blockMs: 60 * 1000 },
@@ -141,7 +145,7 @@ export async function consumeRateLimitAttempt(
   const windowStartedAt = resetWindow ? nowStr : existing.window_started_at;
 
   let blockedUntil: string | null = null;
-  if (nextCount > policy.maxAttempts) {
+  if (nextCount >= policy.maxAttempts) {
     blockedUntil = new Date(nowMs + policy.blockMs).toISOString();
   }
 
@@ -188,6 +192,46 @@ export async function consumeRateLimitAttempt(
 export async function resetRateLimitBucket(action: RateLimitAction, subject: string): Promise<void> {
   const db = await getDatabase();
   await db.runAsync('DELETE FROM security_rate_limits WHERE bucket_key = ?', makeBucketKey(action, subject));
+}
+
+export async function invokeServerAuthRateGuard(
+  action: 'auth_login' | 'password_reset' | 'admin_login' | 'registration' | 'payment_order' | 'utr_submission',
+  subject: string,
+  accessToken?: string | null,
+): Promise<void> {
+  if (!isSupabaseConfigured || !SUPABASE_URL || !SUPABASE_ANON_KEY || typeof fetch !== 'function') {
+    return;
+  }
+  try {
+    const net = await Network.getNetworkStateAsync();
+    if (!net.isConnected || net.isInternetReachable === false) return;
+  } catch {
+    // Proceed when Network state check is unavailable (e.g. web/tests)
+  }
+
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      apikey: SUPABASE_ANON_KEY,
+    };
+    if (accessToken) {
+      headers.Authorization = `Bearer ${accessToken}`;
+    }
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/auth-rate-guard`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ action, subject }),
+    });
+    if (res.status === 429) {
+      const data = (await res.json().catch(() => ({}))) as { retryAfterSeconds?: number; error?: string };
+      const secs = data.retryAfterSeconds ?? 180;
+      throw new Error(data.error || `Too many attempts on server (${action.replace('_', ' ')}). Locked for ${secs}s.`);
+    }
+  } catch (err) {
+    if (err instanceof Error && /too many|locked/i.test(err.message)) {
+      throw err;
+    }
+  }
 }
 
 export async function listSecurityEvents(limit = 100): Promise<

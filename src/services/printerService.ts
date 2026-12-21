@@ -43,6 +43,16 @@ function formatAmountAscii(amount: number, currency: string): string {
   return formatMoney(amount, currency).replace('₹', 'Rs.');
 }
 
+function escapeHtml(value: string | null | undefined): string {
+  if (!value) return '';
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 /**
  * Builds an ESC/POS byte buffer compatible with 58mm (32 cols) and 80mm (48 cols) thermal printers.
  */
@@ -227,8 +237,8 @@ export async function printThermalReceipt(
     .map(
       (i) =>
         `<div style="display:flex;justify-content:space-between;margin:3px 0;">
-           <span>${i.product_name}<br/><small>${i.quantity} ${i.unit} x ${formatMoney(i.unit_price, currency)}</small></span>
-           <strong>${formatMoney(i.line_total, currency)}</strong>
+           <span>${escapeHtml(i.product_name)}<br/><small>${escapeHtml(String(i.quantity))} ${escapeHtml(i.unit)} x ${escapeHtml(formatMoney(i.unit_price, currency))}</small></span>
+           <strong>${escapeHtml(formatMoney(i.line_total, currency))}</strong>
          </div>`,
     )
     .join('');
@@ -248,25 +258,25 @@ export async function printThermalReceipt(
       </head>
       <body>
         <div class="c">
-          <div style="font-size:14px;font-weight:bold;">${business.name}</div>
-          ${business.address ? `<div>${business.address}</div>` : ''}
-          <div>Ph: ${business.phone}</div>
-          ${business.gstin ? `<div>GSTIN: ${business.gstin}</div>` : ''}
+          <div style="font-size:14px;font-weight:bold;">${escapeHtml(business.name)}</div>
+          ${business.address ? `<div>${escapeHtml(business.address)}</div>` : ''}
+          <div>Ph: ${escapeHtml(business.phone)}</div>
+          ${business.gstin ? `<div>GSTIN: ${escapeHtml(business.gstin)}</div>` : ''}
         </div>
         <div class="hr"></div>
-        <div><strong>${sale.invoice_number}</strong> • ${formatDateTime(sale.sale_date)}</div>
-        <div>Cust: ${sale.customer_name || 'Walk-in'}</div>
+        <div><strong>${escapeHtml(sale.invoice_number)}</strong> • ${escapeHtml(formatDateTime(sale.sale_date))}</div>
+        <div>Cust: ${escapeHtml(sale.customer_name || 'Walk-in')}</div>
         <div class="hr"></div>
         ${rows}
         <div class="hr"></div>
-        <div class="row"><span>Subtotal</span><span>${formatMoney(sale.subtotal, currency)}</span></div>
-        ${sale.discount_amount > 0 ? `<div class="row"><span>Discount</span><span>-${formatMoney(sale.discount_amount, currency)}</span></div>` : ''}
-        ${sale.tax_amount > 0 ? `<div class="row"><span>Tax</span><span>${formatMoney(sale.tax_amount, currency)}</span></div>` : ''}
-        <div class="row" style="font-size:13px;font-weight:bold;"><span>TOTAL</span><span>${formatMoney(sale.total_amount, currency)}</span></div>
-        <div class="row"><span>Paid</span><span>${formatMoney(sale.paid_amount, currency)}</span></div>
-        <div class="row"><span>Due</span><span>${formatMoney(sale.due_amount, currency)}</span></div>
+        <div class="row"><span>Subtotal</span><span>${escapeHtml(formatMoney(sale.subtotal, currency))}</span></div>
+        ${sale.discount_amount > 0 ? `<div class="row"><span>Discount</span><span>-${escapeHtml(formatMoney(sale.discount_amount, currency))}</span></div>` : ''}
+        ${sale.tax_amount > 0 ? `<div class="row"><span>Tax</span><span>${escapeHtml(formatMoney(sale.tax_amount, currency))}</span></div>` : ''}
+        <div class="row" style="font-size:13px;font-weight:bold;"><span>TOTAL</span><span>${escapeHtml(formatMoney(sale.total_amount, currency))}</span></div>
+        <div class="row"><span>Paid</span><span>${escapeHtml(formatMoney(sale.paid_amount, currency))}</span></div>
+        <div class="row"><span>Due</span><span>${escapeHtml(formatMoney(sale.due_amount, currency))}</span></div>
         <div class="hr"></div>
-        <div class="c">${footer}<br/>Powered by KarobarX</div>
+        <div class="c">${escapeHtml(footer)}<br/>Powered by KarobarX</div>
       </body>
     </html>
   `;

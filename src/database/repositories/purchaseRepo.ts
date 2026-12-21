@@ -1,6 +1,8 @@
 import { getDatabase, withDbTransaction } from '@/database/sqlite';
 import { enqueueOutbox } from '@/database/repositories/syncRepo';
 import { addMoney, multiplyMoney, roundMoney, subtractMoney } from '@/features/finance/money';
+import { assertActiveSubscriptionEntitlement } from '@/services/entitlementGuard';
+import { assertStaffPermission } from '@/services/staffPermissionGuard';
 import type {
   PaymentMethod,
   Purchase,
@@ -38,6 +40,8 @@ export interface PurchaseDetails {
 }
 
 export async function createPurchase(input: CreatePurchaseInput): Promise<PurchaseDetails> {
+  assertActiveSubscriptionEntitlement('creating purchases');
+  assertStaffPermission('purchases', 'creating purchases');
   if (input.items.length === 0) {
     throw new Error('Add at least one item to save a purchase.');
   }
@@ -423,6 +427,8 @@ export async function returnPurchase(params: {
   purchaseId: string;
   reason?: string;
 }): Promise<void> {
+  assertActiveSubscriptionEntitlement('returning purchases');
+  assertStaffPermission('purchases', 'returning purchases');
   const now = nowIso();
   await withDbTransaction(async (txn) => {
     const purchase = await txn.getFirstAsync<Purchase>(
@@ -494,6 +500,28 @@ export async function returnPurchase(params: {
           now,
           now,
         );
+        await enqueueOutbox(txn, {
+          businessId: params.businessId,
+          tableName: 'inventory_movements',
+          recordId: movId,
+          operation: 'upsert',
+          idempotencyKey: movIdem,
+          payload: {
+            id: movId,
+            business_id: params.businessId,
+            product_id: item.product_id,
+            movement_type: 'purchase_return',
+            quantity_delta: -item.quantity,
+            stock_after: nextStock,
+            unit_cost: item.unit_cost,
+            reference_type: 'purchase',
+            reference_id: purchase.id,
+            notes: `Purchase return: ${purchase.invoice_number}`,
+            idempotency_key: movIdem,
+            created_at: now,
+            updated_at: now,
+          },
+        });
       }
     }
 
@@ -538,6 +566,30 @@ export async function returnPurchase(params: {
           now,
           now,
         );
+        await enqueueOutbox(txn, {
+          businessId: params.businessId,
+          tableName: 'supplier_ledger',
+          recordId: ledgerId,
+          operation: 'upsert',
+          idempotencyKey: ledgerIdem,
+          payload: {
+            id: ledgerId,
+            business_id: params.businessId,
+            supplier_id: purchase.supplier_id,
+            entry_type: 'return',
+            direction: 'credit',
+            amount: purchase.due_amount,
+            balance_after: nextBalance,
+            payment_method: null,
+            reference_type: 'purchase',
+            reference_id: purchase.id,
+            entry_date: now,
+            notes: `Purchase return ${purchase.invoice_number}`,
+            idempotency_key: ledgerIdem,
+            created_at: now,
+            updated_at: now,
+          },
+        });
       }
     }
 
@@ -571,6 +623,8 @@ export async function recordPurchasePayment(params: {
   paymentMethod: PaymentMethod;
   notes?: string;
 }): Promise<void> {
+  assertActiveSubscriptionEntitlement('recording purchase payments');
+  assertStaffPermission('purchases', 'recording purchase payments');
   if (params.amount <= 0) throw new Error('Payment amount must be positive');
   const now = nowIso();
 
@@ -631,6 +685,27 @@ export async function recordPurchasePayment(params: {
       now,
       now,
     );
+    await enqueueOutbox(txn, {
+      businessId: params.businessId,
+      tableName: 'purchase_payments',
+      recordId: payId,
+      operation: 'upsert',
+      idempotencyKey: payIdem,
+      payload: {
+        id: payId,
+        business_id: params.businessId,
+        purchase_id: purchase.id,
+        supplier_id: purchase.supplier_id,
+        amount: payAmount,
+        payment_method: params.paymentMethod,
+        reference_no: null,
+        payment_date: now,
+        notes: params.notes?.trim() || `Payment for ${purchase.invoice_number}`,
+        idempotency_key: payIdem,
+        created_at: now,
+        updated_at: now,
+      },
+    });
 
     if (purchase.supplier_id) {
       const sup = await txn.getFirstAsync<Record<string, unknown>>(
@@ -674,6 +749,30 @@ export async function recordPurchasePayment(params: {
           now,
           now,
         );
+        await enqueueOutbox(txn, {
+          businessId: params.businessId,
+          tableName: 'supplier_ledger',
+          recordId: ledgerId,
+          operation: 'upsert',
+          idempotencyKey: ledgerIdem,
+          payload: {
+            id: ledgerId,
+            business_id: params.businessId,
+            supplier_id: purchase.supplier_id,
+            entry_type: 'payment',
+            direction: 'credit',
+            amount: payAmount,
+            balance_after: nextBalance,
+            payment_method: params.paymentMethod,
+            reference_type: 'purchase',
+            reference_id: purchase.id,
+            entry_date: now,
+            notes: `Paid supplier for ${purchase.invoice_number}`,
+            idempotency_key: ledgerIdem,
+            created_at: now,
+            updated_at: now,
+          },
+        });
       }
     }
   });

@@ -1,57 +1,80 @@
-import { Redirect } from 'expo-router';
+import { type Href, Redirect } from 'expo-router';
 import React from 'react';
-import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
-import { LogoMark } from '@/components/ui/LogoMark';
-import { Typography } from '@/constants/theme';
-import { useAppTheme } from '@/hooks/useAppTheme';
+import { AccountVerificationView } from '@/components/ui/AccountVerificationView';
+import { resolvePostAuthRoute } from '@/features/auth/authRouting';
+import { useAccountVerificationRecovery } from '@/hooks/useAccountVerificationRecovery';
+import { useAdminStore } from '@/stores/adminStore';
 import { useAuthStore } from '@/stores/authStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 
 export default function IndexGateScreen() {
-  const { colors } = useAppTheme();
   const hydrated = useSettingsStore((s) => s.hydrated);
   const hasSeenOnboarding = useSettingsStore((s) => s.hasSeenOnboarding);
   const initialized = useAuthStore((s) => s.initialized);
   const user = useAuthStore((s) => s.user);
   const business = useAuthStore((s) => s.business);
+  const activeShop = useAuthStore((s) => s.activeShop);
+  const entitlement = useAuthStore((s) => s.entitlement);
+  const isOfflineSession = useAuthStore((s) => s.isOfflineSession);
 
-  if (!hydrated || !initialized) {
+  const adminInitialized = useAdminStore((s) => s.initialized);
+  const adminVerifying = useAdminStore((s) => s.verifying);
+  const adminServerVerified = useAdminStore((s) => s.serverVerified);
+  const adminSession = useAdminStore((s) => s.session);
+  const verificationError = useAdminStore((s) => s.verificationError);
+  const isAdminSessionExpired = useAdminStore((s) => s.isSessionExpired);
+
+  const shouldVerify = Boolean(hydrated && initialized && user && !isOfflineSession);
+  const { effectiveError, retrying, handleRetry, handleSignOut } =
+    useAccountVerificationRecovery({
+      shouldVerify,
+      adminInitialized,
+      adminVerifying,
+      verificationError,
+    });
+
+  const targetRoute = resolvePostAuthRoute({
+    settingsHydrated: hydrated,
+    hasSeenOnboarding,
+    authInitialized: initialized,
+    adminInitialized,
+    adminVerifying,
+    adminServerVerified,
+    adminSession,
+    adminSessionExpired: isAdminSessionExpired(),
+    user,
+    business,
+    activeShop,
+    entitlement,
+    isOfflineSession,
+  });
+
+  if (!targetRoute) {
     return (
-      <View style={[styles.container, { backgroundColor: colors.background }]}>
-        <LogoMark size={64} />
-        <Text style={[styles.brand, { color: colors.textPrimary }]}>KarobarX</Text>
-        <Text style={[styles.sub, { color: colors.textMuted }]}>
-          Business Billing, Inventory & Khata
-        </Text>
-        <ActivityIndicator size="small" color={colors.primary} style={{ marginTop: 24 }} />
-      </View>
+      <AccountVerificationView
+        showLogo
+        title="KarobarX"
+        subtitle="Business Billing, Inventory & Khata"
+        error={shouldVerify ? effectiveError : null}
+        retrying={retrying}
+        onRetry={handleRetry}
+        onSignOut={handleSignOut}
+      />
     );
   }
 
-  if (!user) {
-    return <Redirect href={hasSeenOnboarding ? '/(auth)/login' : '/onboarding'} />;
+  if (shouldVerify && effectiveError && targetRoute !== ('/admin' as Href)) {
+    return (
+      <AccountVerificationView
+        showLogo
+        title="KarobarX"
+        error={effectiveError}
+        retrying={retrying}
+        onRetry={handleRetry}
+        onSignOut={handleSignOut}
+      />
+    );
   }
 
-  if (!business) {
-    return <Redirect href="/business-setup" />;
-  }
-
-  return <Redirect href="/(tabs)" />;
+  return <Redirect href={targetRoute as Href} />;
 }
-
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 24,
-  },
-  brand: {
-    ...Typography.display,
-    marginTop: 14,
-  },
-  sub: {
-    ...Typography.body,
-    marginTop: 4,
-  },
-});

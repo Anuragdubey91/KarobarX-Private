@@ -1,5 +1,13 @@
 import { create } from 'zustand';
-import type { Business, BusinessSettings, StaffPermissions, StaffRole } from '@/types/database';
+import type { ShopEntitlementState } from '@/services/licensingService';
+import type {
+  Business,
+  BusinessSettings,
+  LicenseRecord,
+  ShopRecord,
+  StaffPermissions,
+  StaffRole,
+} from '@/types/database';
 
 export interface AuthUserSummary {
   id: string;
@@ -66,6 +74,10 @@ interface AuthState {
   user: AuthUserSummary | null;
   business: Business | null;
   businessSettings: BusinessSettings | null;
+  activeShop: ShopRecord | null;
+  latestLicense: LicenseRecord | null;
+  entitlement: ShopEntitlementState | null;
+  entitlementChecked: boolean;
   activeStaff: ActiveStaffOperator | null;
   isOfflineSession: boolean;
   syncState: SyncStateKind;
@@ -75,6 +87,12 @@ interface AuthState {
   setInitialized: (val: boolean) => void;
   setUser: (user: AuthUserSummary | null, isOffline?: boolean) => void;
   setBusinessContext: (business: Business | null, settings: BusinessSettings | null) => void;
+  setShopEntitlement: (
+    shop: ShopRecord | null,
+    license: LicenseRecord | null,
+    entitlement: ShopEntitlementState | null,
+    checked?: boolean,
+  ) => void;
   setActiveStaff: (staff: ActiveStaffOperator | null) => void;
   exitStaffMode: () => void;
   hasPermission: (key: keyof StaffPermissions) => boolean;
@@ -92,6 +110,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
   business: null,
   businessSettings: null,
+  activeShop: null,
+  latestLicense: null,
+  entitlement: null,
+  entitlementChecked: false,
   activeStaff: null,
   isOfflineSession: false,
   syncState: 'idle',
@@ -102,6 +124,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   setInitialized: (initialized) => set({ initialized }),
   setUser: (user, isOffline = false) => set({ user, isOfflineSession: isOffline }),
   setBusinessContext: (business, businessSettings) => set({ business, businessSettings }),
+  setShopEntitlement: (activeShop, latestLicense, entitlement, checked = true) =>
+    set({ activeShop, latestLicense, entitlement, entitlementChecked: checked }),
   setActiveStaff: (activeStaff) => set({ activeStaff }),
   exitStaffMode: () => set({ activeStaff: null }),
   hasPermission: (key) => {
@@ -121,9 +145,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       user: null,
       business: null,
       businessSettings: null,
+      activeShop: null,
+      latestLicense: null,
+      entitlement: null,
+      entitlementChecked: false,
       activeStaff: null,
       isOfflineSession: false,
+      syncState: 'idle',
       pendingSyncCount: 0,
       failedSyncCount: 0,
+      lastSyncedAt: null,
     }),
 }));

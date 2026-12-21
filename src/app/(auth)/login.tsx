@@ -10,9 +10,11 @@ import { LogoMark } from '@/components/ui/LogoMark';
 import { Screen } from '@/components/ui/Screen';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { loginSchema } from '@/features/validation/schemas';
+import { isVerifiedPlatformRoleSession } from '@/features/auth/authRouting';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import { enterLocalOfflineSession, loginWithEmail } from '@/services/authService';
 import { isSupabaseConfigured } from '@/services/supabase';
+import { useAdminStore } from '@/stores/adminStore';
 import { useAuthStore } from '@/stores/authStore';
 import { useToastStore } from '@/stores/toastStore';
 
@@ -22,6 +24,12 @@ export default function LoginScreen() {
   const initialized = useAuthStore((s) => s.initialized);
   const user = useAuthStore((s) => s.user);
   const business = useAuthStore((s) => s.business);
+  const isOfflineSession = useAuthStore((s) => s.isOfflineSession);
+  const adminInitialized = useAdminStore((s) => s.initialized);
+  const adminVerifying = useAdminStore((s) => s.verifying);
+  const adminServerVerified = useAdminStore((s) => s.serverVerified);
+  const adminSession = useAdminStore((s) => s.session);
+  const isAdminSessionExpired = useAdminStore((s) => s.isSessionExpired);
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -30,14 +38,66 @@ export default function LoginScreen() {
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    if (initialized && user?.emailConfirmed) {
-      router.replace(business ? '/(tabs)' : '/business-setup');
+    if (!initialized || !user?.emailConfirmed) return;
+    if (!isOfflineSession && (!adminInitialized || adminVerifying)) return;
+
+    if (
+      isVerifiedPlatformRoleSession({
+        adminSession,
+        adminServerVerified,
+        adminSessionExpired: isAdminSessionExpired(),
+        userId: user.id,
+        isOfflineSession,
+      })
+    ) {
+      router.replace('/admin' as Href);
+      return;
     }
-  }, [business, initialized, user]);
+
+    const activeShop = useAuthStore.getState().activeShop;
+    const entitlement = useAuthStore.getState().entitlement;
+    if (activeShop?.account_status === 'suspended' || entitlement?.effectiveStatus === 'suspended') {
+      router.replace('/subscription');
+      return;
+    }
+
+    router.replace(business ? '/(tabs)' : '/business-setup');
+  }, [
+    adminInitialized,
+    adminServerVerified,
+    adminSession,
+    adminVerifying,
+    business,
+    initialized,
+    isAdminSessionExpired,
+    isOfflineSession,
+    user,
+  ]);
 
   const navigateAfterAuth = () => {
-    const biz = useAuthStore.getState().business;
-    router.replace(biz ? '/(tabs)' : '/business-setup');
+    const authState = useAuthStore.getState();
+    const adminState = useAdminStore.getState();
+    if (
+      authState.user &&
+      isVerifiedPlatformRoleSession({
+        adminSession: adminState.session,
+        adminServerVerified: adminState.serverVerified,
+        adminSessionExpired: adminState.isSessionExpired(),
+        userId: authState.user.id,
+        isOfflineSession: authState.isOfflineSession,
+      })
+    ) {
+      router.replace('/admin' as Href);
+      return;
+    }
+    if (
+      authState.activeShop?.account_status === 'suspended' ||
+      authState.entitlement?.effectiveStatus === 'suspended'
+    ) {
+      router.replace('/subscription');
+      return;
+    }
+    router.replace(authState.business ? '/(tabs)' : '/business-setup');
   };
 
   const handleLogin = async () => {

@@ -1,6 +1,8 @@
 import { getDatabase, withDbTransaction } from '@/database/sqlite';
 import { enqueueOutbox } from '@/database/repositories/syncRepo';
 import { roundMoney } from '@/features/finance/money';
+import { assertActiveSubscriptionEntitlement } from '@/services/entitlementGuard';
+import { assertStaffPermission } from '@/services/staffPermissionGuard';
 import type { Expense, ExpenseCategory, ExpensePaymentMethod } from '@/types/database';
 import { endOfDayIso, startOfDayIso, startOfMonthIso } from '@/utils/date';
 import { generateId, nowIso } from '@/utils/id';
@@ -62,6 +64,8 @@ export async function getExpenseById(expenseId: string): Promise<Expense | null>
 }
 
 export async function saveExpense(input: SaveExpenseInput): Promise<Expense> {
+  assertActiveSubscriptionEntitlement('recording expenses');
+  assertStaffPermission('reports', 'recording or editing expenses');
   const now = nowIso();
   return withDbTransaction(async (txn) => {
     const existing = input.id
@@ -123,6 +127,8 @@ export async function saveExpense(input: SaveExpenseInput): Promise<Expense> {
 }
 
 export async function softDeleteExpense(businessId: string, expenseId: string): Promise<void> {
+  assertActiveSubscriptionEntitlement('deleting expenses');
+  assertStaffPermission('reports', 'deleting expenses');
   const now = nowIso();
   await withDbTransaction(async (txn) => {
     const existing = await txn.getFirstAsync<Expense>(

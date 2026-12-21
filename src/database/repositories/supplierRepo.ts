@@ -1,6 +1,8 @@
 import { getDatabase, withDbTransaction } from '@/database/sqlite';
 import { enqueueOutbox } from '@/database/repositories/syncRepo';
 import type { SavePartyInput } from '@/database/repositories/customerRepo';
+import { assertActiveSubscriptionEntitlement } from '@/services/entitlementGuard';
+import { assertStaffPermission } from '@/services/staffPermissionGuard';
 import type { Purchase, Supplier } from '@/types/database';
 import { generateId, nowIso } from '@/utils/id';
 
@@ -34,6 +36,8 @@ export async function getSupplierById(supplierId: string): Promise<Supplier | nu
 }
 
 export async function saveSupplier(input: SavePartyInput): Promise<Supplier> {
+  assertActiveSubscriptionEntitlement('saving suppliers');
+  assertStaffPermission('purchases', 'saving suppliers');
   const now = nowIso();
   return withDbTransaction(async (txn) => {
     const existing = input.id
@@ -87,6 +91,8 @@ export async function saveSupplier(input: SavePartyInput): Promise<Supplier> {
 }
 
 export async function softDeleteSupplier(businessId: string, supplierId: string): Promise<void> {
+  assertActiveSubscriptionEntitlement('deleting suppliers');
+  assertStaffPermission('purchases', 'deleting suppliers');
   await withDbTransaction(async (txn) => {
     const existing = await txn.getFirstAsync<Supplier>(
       'SELECT * FROM suppliers WHERE id = ? AND business_id = ?',

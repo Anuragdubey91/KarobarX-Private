@@ -3,10 +3,13 @@ import { router } from 'expo-router';
 import { Activity, KeyRound, Lock, Plus, ShieldCheck, Users } from 'lucide-react-native';
 import React from 'react';
 import { FlatList, Pressable, RefreshControl, StyleSheet, Switch, Text, View } from 'react-native';
+import { OwnerUnlockCard } from '@/components/staff/OwnerUnlockCard';
 import { Badge, Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { PaidModuleGate, useShopEntitlementGuard } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
+import { ShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { ListSkeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
@@ -22,10 +25,10 @@ import type { StaffMember } from '@/types/database';
 
 export default function StaffListScreen() {
   const { colors } = useAppTheme();
+  const { isLocked, isSuspended, canUsePaidModules } = useShopEntitlementGuard();
   const queryClient = useQueryClient();
   const business = useAuthStore((s) => s.business);
   const activeStaff = useAuthStore((s) => s.activeStaff);
-  const exitStaffMode = useAuthStore((s) => s.exitStaffMode);
   const hasPermission = useAuthStore((s) => s.hasPermission);
   const canManageStaff = hasPermission('settings') && activeStaff === null;
   const showToast = useToastStore((s) => s.show);
@@ -62,27 +65,34 @@ export default function StaffListScreen() {
     }
   };
 
+  if (isLocked || isSuspended || !canUsePaidModules) {
+    return (
+      <ShopRouteGuard requiredPermission="owner_only" title="Staff & Access">
+        <PaidModuleGate moduleTitle="Staff & Access">{null}</PaidModuleGate>
+      </ShopRouteGuard>
+    );
+  }
+
   if (!canManageStaff && activeStaff) {
     return (
-      <Screen title="Staff & Permissions" showBack keyboardSafe={false}>
-        <View style={{ padding: Spacing.md }}>
-          <EmptyState
-            icon={<Lock size={26} color={colors.danger} />}
-            title="Owner Access Required"
-            description={`Currently signed in as ${activeStaff.name} (${activeStaff.role}). Switch back to Owner mode to manage staff & permissions.`}
-            actionLabel="Switch to Owner Mode"
-            onAction={() => {
-              exitStaffMode();
-              showToast('success', 'Returned to Owner mode');
-            }}
-          />
-        </View>
-      </Screen>
+      <ShopRouteGuard title="Staff & Permissions">
+        <Screen title="Staff & Permissions" showBack keyboardSafe={false}>
+          <View style={{ padding: Spacing.md, gap: 14 }}>
+            <EmptyState
+              icon={<Lock size={26} color={colors.danger} />}
+              title="Owner Access Required"
+              description={`Currently signed in as ${activeStaff.name} (${activeStaff.role}). Authenticate as Owner to manage staff & permissions.`}
+            />
+            <OwnerUnlockCard />
+          </View>
+        </Screen>
+      </ShopRouteGuard>
     );
   }
 
   return (
-    <Screen
+    <ShopRouteGuard requiredPermission="owner_only" title="Staff & Access">
+      <Screen
       title="Staff & Access"
       subtitle="Roles, PIN login & audit logs"
       showBack
@@ -177,7 +187,8 @@ export default function StaffListScreen() {
           )}
         />
       )}
-    </Screen>
+      </Screen>
+    </ShopRouteGuard>
   );
 }
 

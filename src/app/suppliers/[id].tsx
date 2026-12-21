@@ -10,6 +10,7 @@ import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { KeyboardSafeModal } from '@/components/ui/KeyboardSafeModal';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { addSupplierKhataEntry, listSupplierLedger } from '@/database/repositories/khataRepo';
@@ -41,24 +42,30 @@ export default function SupplierDetailScreen() {
   const [busy, setBusy] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'purchases',
+    title: 'Supplier Ledger',
+  });
 
   const { data: supplier, isLoading } = useQuery({
     queryKey: ['supplier', id],
     queryFn: () => getSupplierById(id),
-    enabled: Boolean(id),
+    enabled: Boolean(id && !routeGuard.blocked),
   });
 
   const { data: stats } = useQuery({
     queryKey: ['supplier-stats', business?.id, id],
     queryFn: () => getSupplierStats(business!.id, id),
-    enabled: Boolean(business?.id && id),
+    enabled: Boolean(business?.id && id && !routeGuard.blocked),
   });
 
   const { data: ledger = [] } = useQuery({
     queryKey: ['supplier-ledger', business?.id, id],
     queryFn: () => listSupplierLedger(business!.id, id),
-    enabled: Boolean(business?.id && id),
+    enabled: Boolean(business?.id && id && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   const handleSaveEntry = async () => {
     if (!business || !supplier || !entryType) return;

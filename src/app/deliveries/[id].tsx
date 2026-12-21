@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { KeyboardSafeModal } from '@/components/ui/KeyboardSafeModal';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
@@ -50,12 +51,18 @@ export default function DeliveryOrderDetailScreen() {
   const [refNo, setRefNo] = useState('');
   const [verified, setVerified] = useState(false);
   const [busy, setBusy] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'deliveries',
+    title: 'Delivery Order',
+  });
 
   const { data: details, isLoading } = useQuery({
     queryKey: ['delivery-detail', id],
     queryFn: () => getDeliveryOrderDetails(id),
-    enabled: Boolean(id),
+    enabled: Boolean(id && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   if (isLoading || !details) {
     return (

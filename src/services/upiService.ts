@@ -123,6 +123,25 @@ export interface GatewayVerifyResult {
  * Queries an authorized merchant-owned verification endpoint if configured.
  * Never fabricates bank verification when no authorized endpoint is configured.
  */
+export function isSafeUpiVerifyEndpoint(rawUrl: string | null | undefined): boolean {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    const isLocalHost = host === 'localhost' || host === '127.0.0.1' || host === '10.0.2.2';
+    if (parsed.protocol === 'https:') {
+      return Boolean(host);
+    }
+    if (parsed.protocol === 'http:' && isLocalHost) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export async function checkMerchantGatewayVerification(params: {
   businessId: string;
   upiVpa: string;
@@ -136,6 +155,16 @@ export async function checkMerchantGatewayVerification(params: {
       status: 'pending',
       message:
         'Automatic bank/gateway verification is not configured for this shop. Scanning a standard UPI QR does not confirm payment automatically — keep payment Pending or verify receipt in your bank/UPI app before manual confirmation.',
+    };
+  }
+
+  if (!isSafeUpiVerifyEndpoint(UPI_VERIFY_ENDPOINT)) {
+    return {
+      available: false,
+      verified: false,
+      status: 'pending',
+      message:
+        'Automatic verification endpoint rejected: HTTPS is required for merchant verification requests.',
     };
   }
 

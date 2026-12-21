@@ -1,3 +1,4 @@
+import type * as SQLite from 'expo-sqlite';
 import * as Network from 'expo-network';
 import { getDatabase, withDbTransaction } from '@/database/sqlite';
 import {
@@ -8,6 +9,7 @@ import {
   computeRenewalDates,
   computeTrialWindow,
   evaluateRegistrationDuplicates,
+  evaluateShopEntitlement,
   formatOrderId,
   FREE_TRIAL_DAYS,
   isValidUtrFormat,
@@ -15,6 +17,7 @@ import {
   normalizeTrialPhone,
   normalizeUtr,
   type AdminPermissionAction,
+  type ShopEntitlementState,
 } from '@/services/licensingService';
 import { isValidApkDownloadUrl, isValidSha256Hex } from '@/services/appUpdateService';
 import { consumeRateLimitAttempt, recordSecurityEvent } from '@/services/rateLimitService';
@@ -28,6 +31,7 @@ import {
   fetchCloudDuplicateUtrOrders,
   fetchCloudLicensesPage,
   fetchCloudPaymentOrdersPage,
+  fetchCloudPlatformPaymentSettings,
   fetchCloudPricingPlans,
   fetchCloudRegistrationsPage,
   fetchCloudRenewalDashboardSummary,
@@ -48,8 +52,10 @@ import {
   setCloudShopAccountStatus,
   submitCloudShopRegistration,
   updateCloudPermittedShopInfo,
+  updateCloudPlatformPaymentSettings,
   updateCloudPricingPlanPrice,
   updateCloudReleaseStatus,
+  type CloudPlatformPaymentSettings,
   type PagedAdminResult,
 } from '@/services/adminCloudService';
 import { getSupabase, isSupabaseConfigured } from '@/services/supabase';
@@ -301,6 +307,64 @@ export async function listPricingPlans(): Promise<PricingPlanRecord[]> {
   return rows.map((r) => ({ ...r, is_active: Boolean(r.is_active) }));
 }
 
+export async function getPlatformPaymentSettings(): Promise<CloudPlatformPaymentSettings> {
+  if (await shouldUseCloudAdmin()) {
+    try {
+      return await fetchCloudPlatformPaymentSettings();
+    } catch (err) {
+      if (!isCloudNetworkError(err) || !canServeOfflineAdminCache()) throw err;
+    }
+  }
+  const res = await refreshPricingPlansFromSupabase().catch(() => null);
+  return {
+    id: 'default',
+    merchant_upi_id: res?.serverVpa || '9149155095@ibl',
+    merchant_name: 'KarobarX Official',
+    is_active: true,
+    updated_at: nowIso(),
+  };
+}
+
+export async function updatePlatformPaymentSettings(params: {
+  actor: AdminActor;
+  merchantUpiId: string;
+  merchantName?: string;
+  reason?: string;
+}): Promise<CloudPlatformPaymentSettings> {
+  assertAdminAction(params.actor, 'change_pricing');
+  if (await shouldUseCloudAdmin()) {
+    return updateCloudPlatformPaymentSettings({
+      merchantUpiId: params.merchantUpiId,
+      merchantName: params.merchantName,
+      reason: params.reason,
+    });
+  }
+  const cleanVpa = params.merchantUpiId.trim();
+  if (!/^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$/.test(cleanVpa)) {
+    throw new Error('Enter a valid merchant UPI ID (e.g. 9149155095@ibl).');
+  }
+  const ts = nowIso();
+  const db = await getDatabase();
+  await db.runAsync(
+    `INSERT INTO admin_activity_logs
+      (id, action, admin_id, admin_label, target_type, target_id, previous_value, new_value, reason, created_at)
+     VALUES (?, 'platform_upi_updated', ?, ?, 'pricing_plan', 'platform_payment_settings', NULL, ?, ?, ?)`,
+    generateId(),
+    params.actor.id,
+    params.actor.label,
+    cleanVpa,
+    params.reason?.trim() || 'Updated local sandbox platform UPI ID',
+    ts,
+  );
+  return {
+    id: 'default',
+    merchant_upi_id: cleanVpa,
+    merchant_name: (params.merchantName ?? 'KarobarX Official').trim() || 'KarobarX Official',
+    is_active: true,
+    updated_at: ts,
+  };
+}
+
 export async function updatePricingPlanPrice(params: {
   actor: AdminActor;
   planId: string;
@@ -428,8 +492,8 @@ export async function submitShopRegistration(input: {
 
     const shopId = generateId();
     const regId = generateId();
-    const shopCode = `KX-SHP-${yr}-${String(shopSeq).padStart(4, '0')}`;
-    const regCode = `KX-REG-${yr}-${String(regSeq).padStart(5, '0')}`;
+    const shopCode = `KX-SHP-${yr}-${String(shopSeq).padStart(4, '0')}-${shopId.slice(0, 4).toUpperCase()}`;
+    const regCode = `KX-REG-${yr}-${String(regSeq).padStart(5, '0')}-${regId.slice(0, 4).toUpperCase()}`;
 
     const role = input.registeredByRole ?? 'self';
     const effectiveRegisteredById =
@@ -1361,9 +1425,10 @@ export async function createPaymentOrder(input: {
       seq + 1,
     );
 
+    const recordId = generateId();
     const orderId = formatOrderId(yr, seq);
     const record: PaymentOrderRecord = {
-      id: generateId(),
+      id: recordId,
       order_id: orderId,
       shop_id: shop.id,
       shop_name: shop.shop_name,
@@ -1732,6 +1797,32 @@ export async function syncPendingShopRegistrations(): Promise<ShopSyncResult> {
             syncedShops += 1;
             continue;
           }
+          // Unique shop_code collision with another device -> regenerate collision-safe code & retry once
+          if (insErr.message.includes('shop_code')) {
+            const safeShopCode = `${shop.shop_code}-${shop.id.slice(0, 4).toUpperCase()}`;
+            const { error: retryErr } = await supabase
+              .from('shops')
+              .insert({ ...shopPayload, shop_code: safeShopCode });
+            if (!retryErr) {
+              await db.runAsync(
+                `UPDATE shops
+                 SET shop_code = ?,
+                     owner_user_id = COALESCE(owner_user_id, ?),
+                     registered_by_id = COALESCE(registered_by_id, ?),
+                     sync_status = 'synced',
+                     sync_error = NULL,
+                     updated_at = ?
+                 WHERE id = ?`,
+                safeShopCode,
+                effectiveOwnerId,
+                effectiveRegById,
+                ts,
+                shop.id,
+              );
+              syncedShops += 1;
+              continue;
+            }
+          }
         }
         throw new Error(insErr.message);
       }
@@ -1814,6 +1905,29 @@ export async function syncPendingShopRegistrations(): Promise<ShopSyncResult> {
 
       const { error: regInsErr } = await supabase.from('shop_registrations').insert(regPayload);
       if (regInsErr) {
+        if (regInsErr.code === '23505' && regInsErr.message.includes('registration_code')) {
+          const safeRegCode = `${reg.registration_code}-${reg.id.slice(0, 4).toUpperCase()}`;
+          const { error: retryErr } = await supabase
+            .from('shop_registrations')
+            .insert({ ...regPayload, registration_code: safeRegCode });
+          if (!retryErr) {
+            await db.runAsync(
+              `UPDATE shop_registrations
+               SET registration_code = ?,
+                   registered_by_id = COALESCE(registered_by_id, ?),
+                   sync_status = 'synced',
+                   sync_error = NULL,
+                   updated_at = ?
+               WHERE id = ?`,
+              safeRegCode,
+              effectiveRegById,
+              ts,
+              reg.id,
+            );
+            syncedRegistrations += 1;
+            continue;
+          }
+        }
         throw new Error(regInsErr.message);
       }
 
@@ -1971,6 +2085,7 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
 
   // Prerequisite Step: sync pending shops & shop_registrations BEFORE any payment_orders
   const shopSync = await syncPendingShopRegistrations();
+  await syncPendingSupportTickets().catch(() => undefined);
 
   const db = await getDatabase();
   const pendingRows = await db.getAllAsync<Omit<PaymentOrderRecord, 'is_renewal'> & { is_renewal: number }>(
@@ -2197,7 +2312,7 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
         const res = await supabase.from('payment_orders').insert(cloudInsertPayload);
         syncErr = res.error;
 
-        // If duplicate primary key occurred (e.g. concurrent insert), fetch cloud state and reconcile idempotently
+        // If duplicate primary key or order_id occurred, reconcile idempotently or re-allocate order_id
         if (syncErr?.code === '23505') {
           const { data: conflictRow } = await supabase
             .from('payment_orders')
@@ -2217,6 +2332,37 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
             if (outcome === 'synced') synced += 1;
             else skipped += 1;
             continue;
+          }
+
+          if (syncErr.message.includes('order_id') && !syncErr.message.includes('utr')) {
+            const safeOrderId = `${order.order_id}-${order.id.slice(0, 4).toUpperCase()}`;
+            const retryRes = await supabase
+              .from('payment_orders')
+              .insert({ ...cloudInsertPayload, order_id: safeOrderId });
+            if (!retryRes.error) {
+              await db.runAsync(
+                `UPDATE payment_orders
+                 SET order_id = ?,
+                     merchant_upi_id = ?,
+                     expected_amount = ?,
+                     server_expected_amount = ?,
+                     sync_validation_status = 'synced',
+                     price_change_note = NULL,
+                     sync_status = 'synced',
+                     updated_at = ?
+                 WHERE id = ? AND updated_at = ?`,
+                safeOrderId,
+                effectiveVpa,
+                serverPlan.price_inr,
+                serverPlan.price_inr,
+                ts,
+                order.id,
+                order.updated_at,
+              );
+              synced += 1;
+              continue;
+            }
+            syncErr = retryRes.error;
           }
         }
       }
@@ -3373,6 +3519,121 @@ export async function rollbackToAppRelease(params: {
 // SUPPORT TICKETS, SALESMEN & DASHBOARD METRICS
 // ============================================================================
 
+const PENDING_SUPPORT_TICKETS_META_KEY = 'pending_support_tickets_v1';
+
+async function readPendingTicketIds(
+  conn: Pick<SQLite.SQLiteDatabase, 'getFirstAsync'>,
+): Promise<string[]> {
+  const row = await conn.getFirstAsync<{ value: string }>(
+    'SELECT value FROM sync_metadata WHERE key = ?',
+    PENDING_SUPPORT_TICKETS_META_KEY,
+  );
+  if (!row?.value) return [];
+  try {
+    const parsed = JSON.parse(row.value) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writePendingTicketIds(
+  conn: Pick<SQLite.SQLiteDatabase, 'runAsync'>,
+  ids: string[],
+  ts: string,
+): Promise<void> {
+  const unique = Array.from(new Set(ids));
+  await conn.runAsync(
+    `INSERT OR REPLACE INTO sync_metadata (key, value, updated_at) VALUES (?, ?, ?)`,
+    PENDING_SUPPORT_TICKETS_META_KEY,
+    JSON.stringify(unique),
+    ts,
+  );
+}
+
+export async function syncPendingSupportTickets(): Promise<{ synced: number; failed: number }> {
+  if (!isSupabaseConfigured) return { synced: 0, failed: 0 };
+  let online = false;
+  try {
+    const net = await Network.getNetworkStateAsync();
+    online = Boolean(net.isConnected && net.isInternetReachable !== false);
+  } catch {
+    online = false;
+  }
+  if (!online) return { synced: 0, failed: 0 };
+
+  const supabase = getSupabase();
+  if (!supabase) return { synced: 0, failed: 0 };
+  const { data: sess } = await supabase.auth.getSession();
+  if (!sess?.session) return { synced: 0, failed: 0 };
+
+  const db = await getDatabase();
+  const pendingIds = await readPendingTicketIds(db);
+  if (pendingIds.length === 0) return { synced: 0, failed: 0 };
+
+  const remaining: string[] = [];
+  let synced = 0;
+  let failed = 0;
+  const ts = nowIso();
+
+  for (const ticketId of pendingIds) {
+    const ticket = await db.getFirstAsync<SupportTicketRecord>(
+      'SELECT * FROM support_tickets WHERE id = ?',
+      ticketId,
+    );
+    if (!ticket) continue;
+
+    try {
+      const payload = {
+        id: ticket.id,
+        ticket_code: ticket.ticket_code,
+        shop_id: ticket.shop_id,
+        shop_name: ticket.shop_name,
+        customer_name: ticket.customer_name,
+        phone: ticket.phone,
+        category: ticket.category,
+        message: ticket.message,
+        status: 'pending' as const,
+      };
+      const { error } = await supabase.from('support_tickets').insert(payload);
+      if (error) {
+        if (error.code === '23505') {
+          if (error.message.includes('ticket_code')) {
+            const safeCode = `${ticket.ticket_code}-${ticket.id.slice(0, 4).toUpperCase()}`;
+            const retry = await supabase
+              .from('support_tickets')
+              .insert({ ...payload, ticket_code: safeCode });
+            if (!retry.error) {
+              await db.runAsync(
+                'UPDATE support_tickets SET ticket_code = ?, updated_at = ? WHERE id = ?',
+                safeCode,
+                ts,
+                ticket.id,
+              );
+              synced += 1;
+              continue;
+            }
+          } else {
+            // Primary key id already exists on server
+            synced += 1;
+            continue;
+          }
+        }
+        remaining.push(ticketId);
+        failed += 1;
+      } else {
+        synced += 1;
+      }
+    } catch {
+      remaining.push(ticketId);
+      failed += 1;
+    }
+  }
+
+  await writePendingTicketIds(db, remaining, ts);
+  return { synced, failed };
+}
+
 export async function createSupportTicket(input: {
   shopId: string;
   shopName: string;
@@ -3385,7 +3646,7 @@ export async function createSupportTicket(input: {
   const ts = nowIso();
   const yr = new Date(ts).getUTCFullYear();
 
-  return withDbTransaction(async (txn) => {
+  const ticket = await withDbTransaction(async (txn) => {
     const counter = await txn.getFirstAsync<{ next_value: number }>(
       "SELECT next_value FROM platform_counters WHERE counter_key = 'ticket_code'",
     );
@@ -3396,9 +3657,10 @@ export async function createSupportTicket(input: {
       seq + 1,
     );
 
-    const ticket: SupportTicketRecord = {
-      id: generateId(),
-      ticket_code: `TKT-${yr}-${String(seq).padStart(4, '0')}`,
+    const id = generateId();
+    const t: SupportTicketRecord = {
+      id,
+      ticket_code: `TKT-${yr}-${String(seq).padStart(4, '0')}-${id.slice(0, 4).toUpperCase()}`,
       shop_id: input.shopId,
       shop_name: input.shopName,
       customer_name: input.customerName,
@@ -3417,42 +3679,26 @@ export async function createSupportTicket(input: {
       `INSERT INTO support_tickets
         (id, ticket_code, shop_id, shop_name, customer_name, phone, category, message, status, admin_reply, replied_by, replied_at, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, ?, ?)`,
-      ticket.id,
-      ticket.ticket_code,
-      ticket.shop_id,
-      ticket.shop_name,
-      ticket.customer_name,
-      ticket.phone,
-      ticket.category,
-      ticket.message,
-      ticket.created_at,
-      ticket.updated_at,
+      t.id,
+      t.ticket_code,
+      t.shop_id,
+      t.shop_name,
+      t.customer_name,
+      t.phone,
+      t.category,
+      t.message,
+      t.created_at,
+      t.updated_at,
     );
-    return ticket;
-  }).then(async (ticket) => {
-    if (isSupabaseConfigured) {
-      try {
-        const supabase = getSupabase();
-        const { data: sess } = (await supabase?.auth.getSession()) ?? { data: { session: null } };
-        if (supabase && sess?.session) {
-          await supabase.from('support_tickets').insert({
-            id: ticket.id,
-            ticket_code: ticket.ticket_code,
-            shop_id: ticket.shop_id,
-            shop_name: ticket.shop_name,
-            customer_name: ticket.customer_name,
-            phone: ticket.phone,
-            category: ticket.category,
-            message: ticket.message,
-            status: 'pending',
-          });
-        }
-      } catch {
-        // Preserve local SQLite ticket when offline or cloud insert fails
-      }
-    }
-    return ticket;
+
+    const pendingIds = await readPendingTicketIds(txn);
+    pendingIds.push(t.id);
+    await writePendingTicketIds(txn, pendingIds, ts);
+    return t;
   });
+
+  await syncPendingSupportTickets().catch(() => undefined);
+  return ticket;
 }
 
 export async function listSupportTicketsPage(params: {
@@ -3780,5 +4026,76 @@ async function computeLocalDashboardMetrics(filter: AdminDateFilter): Promise<Ad
     monthlyRevenue,
     newRegistrations,
     openSupportTickets,
+  };
+}
+
+/**
+ * Resolves the active shopkeeper's local cached shop, latest license, registration status,
+ * and entitlement state from SQLite (preserving offline access until real expiry or suspension).
+ */
+export async function resolveLocalShopEntitlement(params: {
+  ownerUserId?: string | null;
+  businessId?: string | null;
+  businessPhone?: string | null;
+  allowOfflineWorkspaceFallback?: boolean;
+}): Promise<{
+  shop: ShopRecord | null;
+  latestLicense: LicenseRecord | null;
+  registrationStatus: ShopRegistrationStatus | null;
+  hasLockedShop: boolean;
+  entitlement: ShopEntitlementState;
+}> {
+  const db = await getDatabase();
+  const shops = await db.getAllAsync<ShopRecord>(
+    'SELECT * FROM shops ORDER BY created_at DESC',
+  );
+
+  const matchingUserShops = shops.filter(
+    (s) =>
+      (params.businessId && s.business_id === params.businessId) ||
+      (params.ownerUserId && s.owner_user_id === params.ownerUserId) ||
+      (params.businessPhone && s.phone === params.businessPhone),
+  );
+
+  const hasLockedShop = matchingUserShops.some((s) => s.login_status === 'locked');
+  const matchedShop =
+    matchingUserShops.find((s) => s.account_status === 'suspended' || s.login_status === 'locked') ??
+    matchingUserShops[0] ??
+    null;
+
+  if (!matchedShop) {
+    return {
+      shop: null,
+      latestLicense: null,
+      registrationStatus: null,
+      hasLockedShop,
+      entitlement: evaluateShopEntitlement(null, null, nowIso(), {
+        allowOfflineWorkspaceFallback: params.allowOfflineWorkspaceFallback,
+      }),
+    };
+  }
+
+  const [latestLicense, latestReg] = await Promise.all([
+    db.getFirstAsync<LicenseRecord>(
+      'SELECT * FROM licenses WHERE shop_id = ? ORDER BY expiry_date DESC, created_at DESC LIMIT 1',
+      matchedShop.id,
+    ),
+    db.getFirstAsync<{ status: ShopRegistrationStatus }>(
+      'SELECT status FROM shop_registrations WHERE shop_id = ? ORDER BY created_at DESC LIMIT 1',
+      matchedShop.id,
+    ),
+  ]);
+
+  const entitlement = evaluateShopEntitlement(matchedShop, latestLicense ?? null, nowIso(), {
+    registrationStatus: latestReg?.status ?? null,
+    allowOfflineWorkspaceFallback: params.allowOfflineWorkspaceFallback,
+  });
+
+  return {
+    shop: matchedShop,
+    latestLicense: latestLicense ?? null,
+    registrationStatus: latestReg?.status ?? null,
+    hasLockedShop,
+    entitlement,
   };
 }

@@ -6,7 +6,9 @@ import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Input } from '@/components/ui/Input';
+import { PaidModuleGate, useShopEntitlementGuard } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { getBusinessReport, type ReportPeriod } from '@/database/repositories/reportsRepo';
@@ -27,6 +29,7 @@ const PERIODS: { key: ReportPeriod; label: string }[] = [
 
 export default function ReportsScreen() {
   const { colors } = useAppTheme();
+  const { isLocked, isSuspended, canUsePaidModules } = useShopEntitlementGuard();
   const business = useAuthStore((s) => s.business);
   const hasPermission = useAuthStore((s) => s.hasPermission);
   const canViewReports = hasPermission('reports');
@@ -36,6 +39,10 @@ export default function ReportsScreen() {
   const [exportBusy, setExportBusy] = useState<'pdf' | 'csv' | null>(null);
   const [startDate, setStartDate] = useState(new Date().toISOString().slice(0, 8) + '01');
   const [endDate, setEndDate] = useState(new Date().toISOString().slice(0, 10));
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'reports',
+    title: 'Reports & Analytics',
+  });
 
   const {
     data: report,
@@ -46,8 +53,14 @@ export default function ReportsScreen() {
     queryKey: ['reports', business?.id, period, period === 'custom' ? startDate : '', period === 'custom' ? endDate : ''],
     queryFn: () =>
       getBusinessReport(business!.id, period, period === 'custom' ? { startDate, endDate } : undefined),
-    enabled: Boolean(business?.id && canViewReports),
+    enabled: Boolean(business?.id && canViewReports && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
+
+  if (isLocked || isSuspended || !canUsePaidModules) {
+    return <PaidModuleGate moduleTitle="Reports & Analytics" requiredPermission="reports">{null}</PaidModuleGate>;
+  }
 
   if (!canViewReports) {
     return (

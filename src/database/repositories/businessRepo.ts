@@ -1,6 +1,7 @@
 import { DEFAULT_EXPENSE_CATEGORIES, DEFAULT_PRODUCT_CATEGORIES } from '@/constants/categories';
 import { getDatabase, withDbTransaction } from '@/database/sqlite';
 import { enqueueOutbox } from '@/database/repositories/syncRepo';
+import { assertStaffPermission, isOwnerMode } from '@/services/staffPermissionGuard';
 import type {
   Business,
   BusinessSettings,
@@ -122,6 +123,11 @@ export async function saveBusinessAndSettings(
 ): Promise<{ business: Business; settings: BusinessSettings }> {
   const now = nowIso();
   const isNew = !input.id;
+  if (isNew && !isOwnerMode()) {
+    assertStaffPermission('owner_only', 'creating a new business');
+  } else if (!isNew) {
+    assertStaffPermission('settings', 'updating business profile or settings');
+  }
   const businessId = input.id ?? generateId();
 
   return withDbTransaction(async (txn) => {

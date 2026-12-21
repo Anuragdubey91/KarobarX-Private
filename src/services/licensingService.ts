@@ -6,6 +6,7 @@ import type {
   PlatformRole,
   PricingPlanRecord,
   ShopRecord,
+  ShopRegistrationStatus,
 } from '@/types/database';
 
 export const FREE_TRIAL_DAYS = 7;
@@ -149,19 +150,37 @@ export interface ShopEntitlementState {
   statusMessage: string;
 }
 
+export interface ShopEntitlementOptions {
+  registrationStatus?: ShopRegistrationStatus | null;
+  allowOfflineWorkspaceFallback?: boolean;
+}
+
 export function evaluateShopEntitlement(
-  shop: Pick<ShopRecord, 'account_status' | 'trial_expires_at'> | null | undefined,
+  shop:
+    | (Pick<ShopRecord, 'account_status' | 'trial_expires_at'> & {
+        login_status?: ShopRecord['login_status'];
+      })
+    | null
+    | undefined,
   latestLicense: LicenseRecord | null | undefined,
   nowIso = new Date().toISOString(),
+  options?: ShopEntitlementOptions,
 ): ShopEntitlementState {
-  if (shop?.account_status === 'suspended' || latestLicense?.status === 'suspended') {
+  if (
+    shop?.account_status === 'suspended' ||
+    shop?.login_status === 'locked' ||
+    latestLicense?.status === 'suspended'
+  ) {
     return {
       effectiveStatus: 'suspended',
       canUsePaidModules: false,
       preservesData: true,
       canAccessBillingAndSupport: true,
       remainingDays: 0,
-      statusMessage: 'Shop account is suspended. Existing business data is preserved; contact KarobarX support.',
+      statusMessage:
+        shop?.login_status === 'locked'
+          ? 'Your shop login has been locked by administrator. Existing business data is preserved; contact KarobarX support.'
+          : 'Shop account is suspended. Existing business data is preserved; contact KarobarX support.',
     };
   }
 
@@ -209,13 +228,48 @@ export function evaluateShopEntitlement(
     };
   }
 
+  if (options?.registrationStatus === 'rejected') {
+    return {
+      effectiveStatus: 'rejected',
+      canUsePaidModules: false,
+      preservesData: true,
+      canAccessBillingAndSupport: true,
+      remainingDays: 0,
+      statusMessage: 'Shop registration was rejected or requires review. Existing data is preserved; check Subscription & Support.',
+    };
+  }
+
+  if (shop) {
+    return {
+      effectiveStatus: 'pending_payment',
+      canUsePaidModules: false,
+      preservesData: true,
+      canAccessBillingAndSupport: true,
+      remainingDays: 0,
+      statusMessage:
+        'Your shop registration is pending verification or plan activation. Existing data is safe; activate a plan or await trial approval.',
+    };
+  }
+
+  if (options?.allowOfflineWorkspaceFallback) {
+    return {
+      effectiveStatus: 'trial',
+      canUsePaidModules: true,
+      preservesData: true,
+      canAccessBillingAndSupport: true,
+      remainingDays: FREE_TRIAL_DAYS,
+      statusMessage: 'Local offline preview workspace active.',
+    };
+  }
+
   return {
-    effectiveStatus: 'trial',
-    canUsePaidModules: true,
+    effectiveStatus: 'pending_payment',
+    canUsePaidModules: false,
     preservesData: true,
     canAccessBillingAndSupport: true,
-    remainingDays: FREE_TRIAL_DAYS,
-    statusMessage: 'Pending cloud registration sync; local offline workspace active.',
+    remainingDays: 0,
+    statusMessage:
+      'Complete shop registration or activate a KarobarX plan in Subscription & Plans to unlock billing and paid modules.',
   };
 }
 

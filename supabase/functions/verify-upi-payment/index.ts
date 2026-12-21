@@ -6,11 +6,18 @@
 //   supabase secrets set UPI_GATEWAY_WEBHOOK_SECRET=...
 // NEVER store gateway API keys or webhook secrets in the mobile app.
 
+// @ts-nocheck
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import {
+  extractTrustedClientIp,
+  parseJsonBodyWithLimit,
+  verifySignedWebhookRequest,
+} from '../_shared/security.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-upi-signature',
+  'Access-Control-Allow-Headers':
+    'authorization, x-client-info, apikey, content-type, x-upi-signature, x-upi-timestamp, x-upi-nonce',
 };
 
 interface VerifyRequestBody {
@@ -20,30 +27,18 @@ interface VerifyRequestBody {
   amount: number;
 }
 
-async function verifyHmacSignature(
-  secret: string,
-  payload: string,
-  signatureHex: string | null,
-): Promise<boolean> {
-  if (!signatureHex) return false;
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    'raw',
-    enc.encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
-  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(payload));
-  const computed = Array.from(new Uint8Array(sig))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-  return computed.toLowerCase() === signatureHex.trim().toLowerCase();
-}
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const MAX_BODY_BYTES = 32768;
 
-Deno.serve(async (req) => {
+Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
+  }
+  if (req.method !== 'POST') {
+    return new Response(JSON.stringify({ error: 'Method not allowed.' }), {
+      status: 405,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
   }
 
   try {
@@ -54,30 +49,108 @@ Deno.serve(async (req) => {
     const gatewayStatusUrl = Deno.env.get('MERCHANT_UPI_STATUS_API_URL') ?? '';
     const gatewayApiKey = Deno.env.get('MERCHANT_UPI_API_KEY') ?? '';
 
-    // 1. Optional signed gateway webhook callback validation
+    if (!supabaseUrl || !supabaseAnonKey || !serviceRoleKey) {
+      return new Response(JSON.stringify({ error: 'Service temporarily unavailable.' }), {
+        status: 503,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+
+    const serviceClient = createClient(supabaseUrl, serviceRoleKey, {
+      db: { schema: 'public' },
+    });
+    const callerIp = extractTrustedClientIp(req.headers);
+
+    // 1. Optional signed gateway webhook callback validation (rate-limited + constant-time HMAC + timestamp/nonce replay guard)
     const incomingSig = req.headers.get('x-upi-signature');
     if (incomingSig) {
-      const rawBody = await req.text();
       if (!webhookSecret) {
-        return new Response(JSON.stringify({ error: 'Webhook secret not configured' }), {
+        return new Response(JSON.stringify({ error: 'Webhook secret not configured.' }), {
           status: 503,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         });
       }
-      const valid = await verifyHmacSignature(webhookSecret, rawBody, incomingSig);
-      if (!valid) {
-        return new Response(JSON.stringify({ error: 'Invalid webhook signature' }), {
+
+      const { data: whRl, error: whRlErr } = await serviceClient.rpc('check_and_consume_rate_limit', {
+        p_action: 'upi_verify',
+        p_subject: `webhook:${callerIp}`,
+        p_max_attempts: 20,
+        p_window_seconds: 300,
+        p_block_seconds: 60,
+      });
+      if (whRlErr) {
+        return new Response(JSON.stringify({ error: 'Rate limit service temporarily unavailable.' }), {
+          status: 503,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+      if (whRl && whRl.allowed === false) {
+        return new Response(
+          JSON.stringify({ error: `Rate limit exceeded. Retry after ${whRl.retry_after_seconds ?? 60}s.` }),
+          {
+            status: 429,
+            headers: {
+              ...corsHeaders,
+              'Content-Type': 'application/json',
+              'Retry-After': String(whRl.retry_after_seconds ?? 60),
+            },
+          },
+        );
+      }
+
+      const parsedBody = await parseJsonBodyWithLimit<{ status?: unknown; transactionRef?: unknown; utr?: unknown }>(
+        req,
+        MAX_BODY_BYTES,
+      );
+      if (!parsedBody.ok) {
+        return new Response(JSON.stringify({ error: parsedBody.error }), {
+          status: parsedBody.status,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const sigResult = await verifySignedWebhookRequest({
+        secret: webhookSecret,
+        rawBody: parsedBody.rawText,
+        signatureHex: incomingSig,
+        timestampHeader: req.headers.get('x-upi-timestamp'),
+        nonceHeader: req.headers.get('x-upi-nonce'),
+        maxSkewSeconds: 300,
+      });
+      if (!sigResult.valid || !sigResult.replaySubject) {
+        return new Response(JSON.stringify({ error: 'Invalid or expired webhook signature.' }), {
           status: 401,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         });
       }
-      const event = JSON.parse(rawBody) as { status?: string; transactionRef?: string; utr?: string };
+
+      const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+      const { error: replayErr } = await serviceClient.from('webhook_replay_nonces').insert({
+        nonce_key: sigResult.replaySubject,
+        expires_at: expiresAt,
+      });
+      if (replayErr) {
+        if (replayErr.code === '23505') {
+          return new Response(JSON.stringify({ error: 'Duplicate webhook delivery rejected.' }), {
+            status: 409,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ error: 'Webhook replay verification unavailable.' }), {
+          status: 503,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const event = parsedBody.data;
+      const utr = typeof event.utr === 'string' ? event.utr.trim() : undefined;
+      const statusStr = typeof event.status === 'string' ? event.status : '';
       return new Response(
         JSON.stringify({
           available: true,
-          verified: event.status === 'SUCCESS' && Boolean(event.utr),
-          status: event.status === 'SUCCESS' ? 'verified' : event.status === 'FAILED' ? 'failed' : 'pending',
-          utr: event.utr,
+          verified: statusStr === 'SUCCESS' && Boolean(utr && utr.length >= 4),
+          status: statusStr === 'SUCCESS' ? 'verified' : statusStr === 'FAILED' ? 'failed' : 'pending',
+          utr,
         }),
         { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
       );
@@ -86,32 +159,25 @@ Deno.serve(async (req) => {
     // 2. Authenticated shopkeeper check
     const authHeader = req.headers.get('Authorization');
     if (!authHeader) {
-      return new Response(JSON.stringify({ error: 'Missing Authorization header' }), {
+      return new Response(JSON.stringify({ error: 'Missing Authorization header.' }), {
         status: 401,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
 
     const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+      db: { schema: 'public' },
       global: { headers: { Authorization: authHeader } },
     });
 
     const { data: userData, error: userError } = await supabase.auth.getUser();
     if (userError || !userData?.user) {
-      return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+      return new Response(JSON.stringify({ error: 'Unauthorized.' }), {
         status: 401,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
 
-    if (!serviceRoleKey) {
-      return new Response(JSON.stringify({ error: 'Service temporarily unavailable' }), {
-        status: 503,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      });
-    }
-
-    const serviceClient = createClient(supabaseUrl, serviceRoleKey);
     const { data: rl, error: rlErr } = await serviceClient.rpc('check_and_consume_rate_limit', {
       p_action: 'upi_verify',
       p_subject: userData.user.id,
@@ -139,9 +205,26 @@ Deno.serve(async (req) => {
       );
     }
 
-    const body = (await req.json()) as VerifyRequestBody;
-    if (!body.businessId || !body.upiVpa || !body.transactionRef || !(body.amount > 0)) {
-      return new Response(JSON.stringify({ error: 'Missing required payment fields' }), {
+    const parsedReq = await parseJsonBodyWithLimit<VerifyRequestBody>(req, MAX_BODY_BYTES);
+    if (!parsedReq.ok) {
+      return new Response(JSON.stringify({ error: parsedReq.error }), {
+        status: parsedReq.status,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+    const body = parsedReq.data;
+    if (
+      typeof body.businessId !== 'string' ||
+      !UUID_REGEX.test(body.businessId.trim()) ||
+      typeof body.upiVpa !== 'string' ||
+      !body.upiVpa.trim() ||
+      typeof body.transactionRef !== 'string' ||
+      !body.transactionRef.trim() ||
+      typeof body.amount !== 'number' ||
+      !Number.isFinite(body.amount) ||
+      body.amount <= 0
+    ) {
+      return new Response(JSON.stringify({ error: 'Invalid or missing payment fields.' }), {
         status: 400,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
@@ -151,12 +234,12 @@ Deno.serve(async (req) => {
     const { data: biz, error: bizErr } = await supabase
       .from('businesses')
       .select('id, upi_id, owner_id')
-      .eq('id', body.businessId)
+      .eq('id', body.businessId.trim())
       .eq('owner_id', userData.user.id)
       .single();
 
     if (bizErr || !biz) {
-      return new Response(JSON.stringify({ error: 'Forbidden business access' }), {
+      return new Response(JSON.stringify({ error: 'Forbidden business access.' }), {
         status: 403,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
@@ -174,7 +257,7 @@ Deno.serve(async (req) => {
       );
     }
 
-    if (!gatewayStatusUrl || !gatewayApiKey) {
+    if (!gatewayStatusUrl || !gatewayStatusUrl.startsWith('https://') || !gatewayApiKey) {
       return new Response(
         JSON.stringify({
           available: false,
@@ -195,12 +278,12 @@ Deno.serve(async (req) => {
       },
       body: JSON.stringify({
         upiVpa: biz.upi_id,
-        transactionRef: body.transactionRef,
+        transactionRef: body.transactionRef.trim(),
         amount: Number(body.amount.toFixed(2)),
       }),
     });
 
-    const gwData = (await gwRes.json()) as {
+    const gwData = (await gwRes.json().catch(() => ({}))) as {
       paid?: boolean;
       status?: string;
       amount?: number;
@@ -225,9 +308,9 @@ Deno.serve(async (req) => {
       }),
       { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
     );
-  } catch (err) {
+  } catch {
     return new Response(
-      JSON.stringify({ error: err instanceof Error ? err.message : 'Verification error' }),
+      JSON.stringify({ error: 'Verification error.' }),
       { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
     );
   }

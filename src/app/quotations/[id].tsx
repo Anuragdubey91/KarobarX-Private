@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { KeyboardSafeModal } from '@/components/ui/KeyboardSafeModal';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
@@ -52,12 +53,18 @@ export default function QuotationDetailScreen() {
   const [verified, setVerified] = useState(false);
   const [busy, setBusy] = useState(false);
   const [shareBusy, setShareBusy] = useState<'pdf' | 'whatsapp' | null>(null);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'quotations',
+    title: 'Quotation Details',
+  });
 
   const { data: details, isLoading } = useQuery({
     queryKey: ['quotation-detail', id],
     queryFn: () => getQuotationDetails(id),
-    enabled: Boolean(id),
+    enabled: Boolean(id && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   if (isLoading || !details) {
     return (

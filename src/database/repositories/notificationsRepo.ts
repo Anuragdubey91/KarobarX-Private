@@ -214,20 +214,23 @@ export async function createNotificationWithConn(
       return { notification: mapNotificationRow(byKey), created: false };
     }
 
-    // Match legacy pre-migration rows on the same calendar period without event_key
-    // so read or unread notifications from earlier versions are never duplicated.
+    // Match legacy pre-migration rows on the same local calendar period without event_key
+    // so read or unread notifications from earlier versions are never duplicated across UTC midnight offsets.
     if (params.entityId && params.periodDate) {
-      const legacy = await txn.getFirstAsync<RawNotifRow>(
+      const legacyCandidates = await txn.getAllAsync<RawNotifRow>(
         `SELECT * FROM notifications
          WHERE business_id = ? AND event_key IS NULL AND type = ?
            AND COALESCE(entity_id, '') = ?
-           AND substr(created_at, 1, 10) = ?
-         LIMIT 1`,
+         ORDER BY created_at DESC`,
         params.businessId,
         params.type,
         params.entityId,
-        params.periodDate,
       );
+      const legacy = legacyCandidates.find((row) => {
+        if (row.created_at.slice(0, 10) === params.periodDate) return true;
+        const parsed = new Date(row.created_at);
+        return !Number.isNaN(parsed.getTime()) && toDateInputString(parsed) === params.periodDate;
+      });
       if (legacy) {
         await txn.runAsync(
           'UPDATE notifications SET event_key = ? WHERE id = ? AND event_key IS NULL',

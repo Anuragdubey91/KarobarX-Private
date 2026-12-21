@@ -10,6 +10,7 @@ import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { KeyboardSafeModal } from '@/components/ui/KeyboardSafeModal';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
@@ -43,18 +44,24 @@ export default function ProductDetailScreen() {
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: ['pos', 'inventory'],
+    title: 'Product Details',
+  });
 
   const { data: product, isLoading } = useQuery({
     queryKey: ['product', id],
     queryFn: () => getProductById(id),
-    enabled: Boolean(id),
+    enabled: Boolean(id && !routeGuard.blocked),
   });
 
   const { data: movements = [] } = useQuery({
     queryKey: ['product-movements', business?.id, id],
     queryFn: () => listInventoryMovements(business!.id, id),
-    enabled: Boolean(business?.id && id),
+    enabled: Boolean(business?.id && id && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   const handleAdjust = async () => {
     if (!business || !product || !adjustModal) return;

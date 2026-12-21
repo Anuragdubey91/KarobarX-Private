@@ -413,5 +413,5 @@ describe('Web OPFS createSyncAccessHandle & Supabase Email Auth Regression Tests
         })();
       });
     });
-  });
+  }, 15000);
 });

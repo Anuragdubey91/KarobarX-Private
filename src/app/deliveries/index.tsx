@@ -6,6 +6,7 @@ import { FlatList, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View
 import { Badge, Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { ListSkeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { listDeliveryOrders } from '@/database/repositories/deliveryRepo';
@@ -38,6 +39,10 @@ export default function DeliveryOrdersListScreen() {
   const business = useAuthStore((s) => s.business);
   const currency = business?.currency ?? 'INR';
   const [status, setStatus] = useState<DeliveryOrderStatus | 'all'>('all');
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'deliveries',
+    title: 'Home Deliveries',
+  });
 
   const {
     data: orders = [],
@@ -47,8 +52,10 @@ export default function DeliveryOrdersListScreen() {
   } = useQuery({
     queryKey: ['delivery-orders', business?.id, status],
     queryFn: () => listDeliveryOrders(business!.id, status),
-    enabled: Boolean(business?.id),
+    enabled: Boolean(business?.id && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   return (
     <Screen

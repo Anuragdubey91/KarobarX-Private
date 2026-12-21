@@ -1,11 +1,13 @@
-import { router, useLocalSearchParams } from 'expo-router';
+import { type Href, Redirect, router, useLocalSearchParams } from 'expo-router';
 import React, { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import { AccountVerificationView } from '@/components/ui/AccountVerificationView';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { Screen } from '@/components/ui/Screen';
+import { StaffAccessDeniedScreen } from '@/components/ui/ShopRouteGuard';
 import {
   BUSINESS_CATEGORIES,
   CURRENCIES,
@@ -14,10 +16,13 @@ import {
 } from '@/constants/categories';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { saveBusinessAndSettings } from '@/database/repositories/businessRepo';
+import { isVerifiedPlatformRoleSession } from '@/features/auth/authRouting';
 import { businessSetupSchema } from '@/features/validation/schemas';
+import { useAccountVerificationRecovery } from '@/hooks/useAccountVerificationRecovery';
 import { useAppTheme } from '@/hooks/useAppTheme';
-import { setActiveBusinessId } from '@/services/authService';
+import { refreshActiveShopEntitlement, setActiveBusinessId } from '@/services/authService';
 import { syncNow } from '@/services/syncEngine';
+import { useAdminStore } from '@/stores/adminStore';
 import { useAuthStore } from '@/stores/authStore';
 import { usePosStore } from '@/stores/posStore';
 import { useToastStore } from '@/stores/toastStore';
@@ -26,10 +31,42 @@ export default function BusinessSetupScreen() {
   const { colors } = useAppTheme();
   const { mode } = useLocalSearchParams<{ mode?: string }>();
   const isAddMode = mode === 'add';
+  const authInitialized = useAuthStore((s) => s.initialized);
   const user = useAuthStore((s) => s.user);
+  const isOfflineSession = useAuthStore((s) => s.isOfflineSession);
+  const business = useAuthStore((s) => s.business);
+  const activeStaff = useAuthStore((s) => s.activeStaff);
   const setBusinessContext = useAuthStore((s) => s.setBusinessContext);
-  const exitStaffMode = useAuthStore((s) => s.exitStaffMode);
+  const adminInitialized = useAdminStore((s) => s.initialized);
+  const adminVerifying = useAdminStore((s) => s.verifying);
+  const adminServerVerified = useAdminStore((s) => s.serverVerified);
+  const adminSession = useAdminStore((s) => s.session);
+  const verificationError = useAdminStore((s) => s.verificationError);
+  const isAdminSessionExpired = useAdminStore((s) => s.isSessionExpired);
   const showToast = useToastStore((s) => s.show);
+
+  const shouldVerifyCloudRole = Boolean(authInitialized && user && !isOfflineSession);
+  const { effectiveError, retrying, handleRetry, handleSignOut } =
+    useAccountVerificationRecovery({
+      shouldVerify: shouldVerifyCloudRole,
+      adminInitialized,
+      adminVerifying,
+      verificationError,
+    });
+
+  const awaitingVerification =
+    !authInitialized || Boolean(user && !isOfflineSession && (!adminInitialized || adminVerifying));
+
+  const isPlatformStaff = Boolean(
+    user &&
+      isVerifiedPlatformRoleSession({
+        adminSession,
+        adminServerVerified,
+        adminSessionExpired: isAdminSessionExpired(),
+        userId: user.id,
+        isOfflineSession,
+      }),
+  );
 
   const [name, setName] = useState('');
   const [ownerName, setOwnerName] = useState(user?.fullName || '');
@@ -50,6 +87,10 @@ export default function BusinessSetupScreen() {
 
   const handleSave = async () => {
     if (!user) return;
+    if (business && activeStaff && activeStaff.role !== 'owner') {
+      showToast('error', 'Owner verification required to add or modify businesses.');
+      return;
+    }
     const parsed = businessSetupSchema.safeParse({
       name,
       owner_name: ownerName,
@@ -86,18 +127,69 @@ export default function BusinessSetupScreen() {
         ...parsed.data,
       });
       await setActiveBusinessId(business.id);
-      exitStaffMode();
       setBusinessContext(business, settings);
       usePosStore.getState().resetCart(settings.gst_enabled);
+      await refreshActiveShopEntitlement({
+        pullCloud: true,
+        userId: user.id,
+        business,
+      }).catch(() => undefined);
       syncNow(business.id).catch(() => undefined);
       showToast('success', `${business.name} is ready!`);
-      router.replace('/(tabs)');
+      const latestAuth = useAuthStore.getState();
+      if (
+        latestAuth.activeShop?.account_status === 'suspended' ||
+        latestAuth.entitlement?.effectiveStatus === 'suspended'
+      ) {
+        router.replace('/subscription');
+      } else {
+        router.replace('/(tabs)');
+      }
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Failed to save business');
     } finally {
       setLoading(false);
     }
   };
+
+  if (!authInitialized) {
+    return (
+      <Screen edges={['top', 'bottom', 'left', 'right']}>
+        <AccountVerificationView
+          title="Verifying account access..."
+          error={null}
+          onRetry={handleRetry}
+          onSignOut={handleSignOut}
+        />
+      </Screen>
+    );
+  }
+
+  if (!user) {
+    return <Redirect href="/(auth)/login" />;
+  }
+
+  if (isPlatformStaff) {
+    return <Redirect href={'/admin' as Href} />;
+  }
+
+  if (business && activeStaff && activeStaff.role !== 'owner') {
+    return <StaffAccessDeniedScreen requiredPermission="owner_only" title="Add New Business" />;
+  }
+
+  if (awaitingVerification || (shouldVerifyCloudRole && effectiveError)) {
+    return (
+      <Screen edges={['top', 'bottom', 'left', 'right']}>
+        <AccountVerificationView
+          title="Verifying account access..."
+          error={shouldVerifyCloudRole ? effectiveError : null}
+          retrying={retrying}
+          onRetry={handleRetry}
+          onSignOut={handleSignOut}
+        />
+      </Screen>
+    );
+  }
 
   return (
     <Screen

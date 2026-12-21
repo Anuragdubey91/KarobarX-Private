@@ -1,4 +1,6 @@
+import * as Crypto from 'expo-crypto';
 import * as Linking from 'expo-linking';
+import * as Network from 'expo-network';
 import type { EmailOtpType, SupabaseClient } from '@supabase/supabase-js';
 import { Platform } from 'react-native';
 import { isDatabaseInitialized, withDbTransaction } from '@/database/sqlite';
@@ -7,12 +9,22 @@ import {
   getBusinessByOwner,
   getBusinessSettings,
 } from '@/database/repositories/businessRepo';
-import { getSupabase, isSupabaseConfigured } from '@/services/supabase';
+import { recordStaffActivity } from '@/database/repositories/staffRepo';
+import {
+  clearPersistedAdminSessionState,
+  syncCloudPlatformRoleForSession,
+} from '@/services/adminAuthService';
+import { pullShopkeeperCloudEntitlementForAccount } from '@/services/adminCloudService';
+import { resolveLocalShopEntitlement } from '@/database/repositories/adminRepo';
+import { assertStaffPermission } from '@/services/staffPermissionGuard';
+import { getSupabase, getSupabaseProjectRef, isSupabaseConfigured } from '@/services/supabase';
 import {
   assertRateLimitNotBlocked,
   consumeRateLimitAttempt,
+  invokeServerAuthRateGuard,
   resetRateLimitBucket,
 } from '@/services/rateLimitService';
+import { useAdminStore } from '@/stores/adminStore';
 import { useAuthStore, type AuthUserSummary } from '@/stores/authStore';
 import { usePosStore } from '@/stores/posStore';
 import { generateId } from '@/utils/id';
@@ -20,10 +32,30 @@ import { deleteSecureItem, getSecureItem, setSecureItem } from '@/utils/secureSt
 
 const CACHED_USER_KEY = 'karobarx_cached_user_v1';
 const ACTIVE_BUSINESS_KEY = 'karobarx_active_business_v1';
+const OWNER_UNLOCK_PIN_PREFIX = 'karobarx_owner_unlock_pin_v1';
 const AUTH_BROADCAST_CHANNEL = 'karobarx_web_auth_v1';
+const AUTH_SESSION_TIMEOUT_MS = 10_000;
 
 let authListenersBound = false;
 let restoreInFlight: Promise<void> | null = null;
+
+async function withAuthTimeout<T>(
+  promise: PromiseLike<T>,
+  timeoutMs: number,
+  message: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
 
 function broadcastWebAuthChange(): void {
   if (Platform.OS !== 'web' || typeof BroadcastChannel === 'undefined') return;
@@ -36,20 +68,27 @@ function broadcastWebAuthChange(): void {
   }
 }
 
-async function processWebTokenHashIfPresent(supabase: SupabaseClient): Promise<void> {
-  if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+async function processWebTokenHashIfPresent(supabase: SupabaseClient): Promise<boolean> {
+  if (Platform.OS !== 'web' || typeof window === 'undefined') return false;
   try {
     const url = new URL(window.location.href);
     const tokenHash = url.searchParams.get('token_hash');
     const type = url.searchParams.get('type') as EmailOtpType | null;
     if (tokenHash && type) {
-      await supabase.auth.verifyOtp({ token_hash: tokenHash, type });
+      await withAuthTimeout(
+        supabase.auth.verifyOtp({ token_hash: tokenHash, type }),
+        AUTH_SESSION_TIMEOUT_MS,
+        'Email verification timed out.',
+      );
       url.searchParams.delete('token_hash');
       url.searchParams.delete('type');
       window.history?.replaceState?.({}, '', url.toString());
+      return true;
     }
+    return false;
   } catch {
     // Fall back cleanly to getSession / URL hash detection
+    return false;
   }
 }
 
@@ -64,8 +103,12 @@ function bindAuthStateListenersOnce(supabase: SupabaseClient | null): void {
         void (async () => {
           await clearCachedUser();
           await deleteSecureItem(ACTIVE_BUSINESS_KEY);
+          await clearPersistedAdminSessionState();
           usePosStore.getState().resetCart();
           store.clearSession();
+          const adminStore = useAdminStore.getState();
+          adminStore.setVerifying(false);
+          adminStore.setInitialized(true);
           broadcastWebAuthChange();
         })();
         return;
@@ -84,12 +127,40 @@ function bindAuthStateListenersOnce(supabase: SupabaseClient | null): void {
           emailConfirmed: Boolean(u.email_confirmed_at),
         };
         void (async () => {
+          const prevUserId = store.user?.id ?? null;
+          const adminState = useAdminStore.getState();
+          const shouldVerifyRole =
+            event !== 'TOKEN_REFRESHED' ||
+            prevUserId !== u.id ||
+            !adminState.initialized ||
+            adminState.verificationError !== null;
+
+          const adminSession = shouldVerifyRole
+            ? await syncCloudPlatformRoleForSession()
+            : adminState.session;
+
           await cacheUserLocally(summary);
-          store.setUser(summary, false);
-          if (isDatabaseInitialized()) {
+          if (adminSession?.role === 'super_admin' || adminSession?.role === 'salesman') {
+            store.setBusinessContext(null, null);
+            store.setShopEntitlement(null, null, null, false);
+          } else if (isDatabaseInitialized()) {
             await loadBusinessForUser(summary.id);
+            const entRes = await refreshActiveShopEntitlement({
+              pullCloud: false,
+              userId: summary.id,
+              business: useAuthStore.getState().business,
+            });
+            if (entRes?.hasLockedShop) {
+              await supabase.auth.signOut().catch(() => undefined);
+              await clearCachedUser();
+              store.clearSession();
+              return;
+            }
           }
-          broadcastWebAuthChange();
+          store.setUser(summary, false);
+          if (event === 'SIGNED_IN' && prevUserId !== u.id) {
+            broadcastWebAuthChange();
+          }
         })();
       }
     });
@@ -100,7 +171,7 @@ function bindAuthStateListenersOnce(supabase: SupabaseClient | null): void {
       const bc = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
       bc.onmessage = (msg) => {
         if (msg?.data?.type === 'KAROBARX_AUTH_UPDATED') {
-          void restoreAuthSession();
+          void restoreAuthSession({ fromBroadcast: true });
         }
       };
     } catch {
@@ -117,14 +188,44 @@ export async function getActiveBusinessId(): Promise<string | null> {
   return getSecureItem(ACTIVE_BUSINESS_KEY);
 }
 
-async function cacheUserLocally(user: AuthUserSummary): Promise<void> {
-  await setSecureItem(CACHED_USER_KEY, JSON.stringify(user));
+interface PersistedCachedUser {
+  user: AuthUserSummary;
+  projectRef?: string | null;
+  isLocalOfflineOnly?: boolean;
+}
+
+function readActiveProjectRef(): string | null {
+  if (!isSupabaseConfigured) return null;
+  return typeof getSupabaseProjectRef === 'function' ? getSupabaseProjectRef() : null;
+}
+
+async function cacheUserLocally(user: AuthUserSummary, isLocalOfflineOnly = false): Promise<void> {
+  const payload: PersistedCachedUser = {
+    user,
+    projectRef: readActiveProjectRef(),
+    isLocalOfflineOnly,
+  };
+  await setSecureItem(CACHED_USER_KEY, JSON.stringify(payload));
 }
 
 async function getCachedUserLocally(): Promise<AuthUserSummary | null> {
   try {
     const raw = await getSecureItem(CACHED_USER_KEY);
-    return raw ? (JSON.parse(raw) as AuthUserSummary) : null;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistedCachedUser | AuthUserSummary;
+    if ('user' in parsed && parsed.user) {
+      const currentRef = readActiveProjectRef();
+      if (
+        (isSupabaseConfigured && parsed.isLocalOfflineOnly) ||
+        (isSupabaseConfigured && currentRef && !parsed.projectRef) ||
+        (parsed.projectRef && currentRef && parsed.projectRef !== currentRef)
+      ) {
+        await clearCachedUser();
+        return null;
+      }
+      return parsed.user;
+    }
+    return parsed as AuthUserSummary;
   } catch {
     return null;
   }
@@ -136,6 +237,7 @@ async function clearCachedUser(): Promise<void> {
 
 export async function restoreAuthSession(options?: {
   skipBusinessLoad?: boolean;
+  fromBroadcast?: boolean;
 }): Promise<void> {
   if (restoreInFlight) {
     await restoreInFlight;
@@ -154,8 +256,12 @@ export async function restoreAuthSession(options?: {
 
       if (supabase) {
         try {
-          await processWebTokenHashIfPresent(supabase);
-          const { data, error } = await supabase.auth.getSession();
+          const processedUrlToken = await processWebTokenHashIfPresent(supabase);
+          const { data, error } = await withAuthTimeout(
+            supabase.auth.getSession(),
+            AUTH_SESSION_TIMEOUT_MS,
+            'Timed out restoring Supabase session.',
+          );
           if (!error && data.session?.user) {
             const u = data.session.user;
             const summary: AuthUserSummary = {
@@ -165,11 +271,31 @@ export async function restoreAuthSession(options?: {
               phone: u.phone ?? null,
               emailConfirmed: Boolean(u.email_confirmed_at),
             };
+            const adminSession = await syncCloudPlatformRoleForSession();
             await cacheUserLocally(summary);
-            store.setUser(summary, false);
-            broadcastWebAuthChange();
             if (!options?.skipBusinessLoad && isDatabaseInitialized()) {
-              await loadBusinessForUser(summary.id);
+              if (adminSession?.role === 'super_admin' || adminSession?.role === 'salesman') {
+                store.setBusinessContext(null, null);
+                store.setShopEntitlement(null, null, null, false);
+              } else {
+                await loadBusinessForUser(summary.id);
+                const entRes = await refreshActiveShopEntitlement({
+                  pullCloud: true,
+                  userId: summary.id,
+                  business: useAuthStore.getState().business,
+                });
+                if (entRes?.hasLockedShop) {
+                  await supabase.auth.signOut().catch(() => undefined);
+                  await clearCachedUser();
+                  store.clearSession();
+                  store.setInitialized(true);
+                  return;
+                }
+              }
+            }
+            store.setUser(summary, false);
+            if (processedUrlToken && !options?.fromBroadcast) {
+              broadcastWebAuthChange();
             }
             store.setInitialized(true);
             return;
@@ -180,14 +306,29 @@ export async function restoreAuthSession(options?: {
       }
 
       // Fallback to offline cached user session if device is offline or in local-only mode
+      // Never trust locally cached admin role for automatic privilege routing
+      await clearPersistedAdminSessionState();
       const cached = await getCachedUserLocally();
       if (cached) {
-        store.setUser(cached, true);
         if (!options?.skipBusinessLoad && isDatabaseInitialized()) {
           await loadBusinessForUser(cached.id);
+          const entRes = await refreshActiveShopEntitlement({
+            pullCloud: false,
+            userId: cached.id,
+            business: useAuthStore.getState().business,
+          });
+          if (entRes?.hasLockedShop) {
+            await clearCachedUser();
+            store.clearSession();
+            return;
+          }
         }
+        store.setUser(cached, true);
       }
     } finally {
+      const adminStore = useAdminStore.getState();
+      adminStore.setVerifying(false);
+      adminStore.setInitialized(true);
       store.setInitialized(true);
     }
   })();
@@ -198,10 +339,75 @@ export async function restoreAuthSession(options?: {
   await restoreInFlight;
 }
 
+export async function refreshActiveShopEntitlement(options?: {
+  pullCloud?: boolean;
+  userId?: string | null;
+  business?: ReturnType<typeof useAuthStore.getState>['business'];
+}) {
+  if (!isDatabaseInitialized()) return null;
+  const state = useAuthStore.getState();
+  const userId = options?.userId ?? state.user?.id ?? null;
+  const business = options?.business !== undefined ? options.business : state.business;
+  if (!userId && !business) {
+    return null;
+  }
+
+  if (options?.pullCloud && isSupabaseConfigured && userId) {
+    try {
+      await withAuthTimeout(
+        pullShopkeeperCloudEntitlementForAccount({
+          ownerUserId: userId,
+          businessId: business?.id ?? null,
+          shopId: state.activeShop?.id ?? null,
+        }),
+        6_000,
+        'Shop entitlement sync timed out.',
+      );
+    } catch {
+      // Preserve offline cached entitlement on transient network failure
+    }
+  }
+
+  const resolved = await resolveLocalShopEntitlement({
+    ownerUserId: userId,
+    businessId: business?.id ?? null,
+    businessPhone: business?.phone ?? null,
+    allowOfflineWorkspaceFallback: !isSupabaseConfigured,
+  });
+
+  useAuthStore
+    .getState()
+    .setShopEntitlement(resolved.shop, resolved.latestLicense, resolved.entitlement, true);
+  return resolved;
+}
+
 export async function loadActiveUserBusinessContext(): Promise<void> {
-  const userId = useAuthStore.getState().user?.id;
+  const state = useAuthStore.getState();
+  const userId = state.user?.id;
   if (!userId || !isDatabaseInitialized()) return;
+  const adminState = useAdminStore.getState();
+  if (
+    adminState.serverVerified &&
+    (adminState.session?.role === 'super_admin' || adminState.session?.role === 'salesman') &&
+    adminState.session.userId === userId &&
+    !adminState.isSessionExpired()
+  ) {
+    state.setBusinessContext(null, null);
+    state.setShopEntitlement(null, null, null, false);
+    return;
+  }
   await loadBusinessForUser(userId);
+  const entRes = await refreshActiveShopEntitlement({
+    pullCloud: isSupabaseConfigured && !state.isOfflineSession,
+    userId,
+    business: useAuthStore.getState().business,
+  });
+  if (entRes?.hasLockedShop) {
+    const supabase = getSupabase();
+    await supabase?.auth.signOut().catch(() => undefined);
+    await clearCachedUser();
+    useAuthStore.getState().clearSession();
+  }
 }
 
 export async function loadBusinessForUser(userId: string): Promise<void> {
@@ -222,6 +428,7 @@ export async function loadBusinessForUser(userId: string): Promise<void> {
  * Switches the active shop context cleanly so UPI ID, cart, and permissions are strictly isolated per business.
  */
 export async function switchActiveBusiness(businessId: string): Promise<void> {
+  assertStaffPermission('owner_only', 'switching businesses');
   const store = useAuthStore.getState();
   const userId = store.user?.id;
   if (!userId) throw new Error('No signed-in user session.');
@@ -232,10 +439,14 @@ export async function switchActiveBusiness(businessId: string): Promise<void> {
   }
 
   const settings = await getBusinessSettings(target.id);
-  store.exitStaffMode();
   store.setBusinessContext(target, settings);
   usePosStore.getState().resetCart(settings?.gst_enabled ?? true);
   await setActiveBusinessId(target.id);
+  await refreshActiveShopEntitlement({
+    pullCloud: isSupabaseConfigured && !store.isOfflineSession,
+    userId,
+    business: target,
+  });
 }
 
 export async function signUpWithEmail(params: {
@@ -276,9 +487,14 @@ export async function signUpWithEmail(params: {
       phone: params.phone?.trim() || null,
       emailConfirmed: Boolean(data.user.email_confirmed_at),
     };
+    const adminSession = await syncCloudPlatformRoleForSession();
     await cacheUserLocally(summary);
+    if (adminSession?.role === 'super_admin' || adminSession?.role === 'salesman') {
+      useAuthStore.getState().setBusinessContext(null, null);
+    } else {
+      await loadBusinessForUser(summary.id);
+    }
     useAuthStore.getState().setUser(summary, false);
-    await loadBusinessForUser(summary.id);
   }
 
   return { needsEmailVerification };
@@ -289,42 +505,72 @@ export async function loginWithEmail(params: {
   password: string;
 }): Promise<AuthUserSummary> {
   const emailKey = params.email.trim().toLowerCase() || 'unknown';
-  await assertRateLimitNotBlocked('auth_login', emailKey);
+  const adminStore = useAdminStore.getState();
+  adminStore.setVerificationError(null);
+  adminStore.setVerifying(true);
+  try {
+    await assertRateLimitNotBlocked('auth_login', emailKey);
 
-  const supabase = getSupabase();
-  if (!supabase) {
-    throw new Error(
-      'Supabase is not configured. Configure .env credentials or use Local Offline Mode.',
-    );
-  }
-
-  const { data, error } = await supabase.auth.signInWithPassword({
-    email: params.email.trim(),
-    password: params.password,
-  });
-
-  if (error || !data.user) {
-    const rl = await consumeRateLimitAttempt('auth_login', emailKey);
-    if (!rl.allowed) {
-      throw new Error(`Too many login attempts. Locked for ${rl.retryAfterSeconds}s.`);
+    const supabase = getSupabase();
+    if (!supabase) {
+      throw new Error(
+        'Supabase is not configured. Configure .env credentials or use Local Offline Mode.',
+      );
     }
-    throw new Error(error?.message || 'Unable to sign in. Check credentials.');
+
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: params.email.trim(),
+      password: params.password,
+    });
+
+    if (error || !data.user) {
+      await invokeServerAuthRateGuard('auth_login', emailKey);
+      const rl = await consumeRateLimitAttempt('auth_login', emailKey);
+      if (!rl.allowed) {
+        throw new Error(`Too many login attempts. Locked for ${rl.retryAfterSeconds}s.`);
+      }
+      throw new Error(error?.message || 'Unable to sign in. Check credentials.');
+    }
+
+    await resetRateLimitBucket('auth_login', emailKey);
+
+    const adminSession = await syncCloudPlatformRoleForSession();
+
+    const summary: AuthUserSummary = {
+      id: data.user.id,
+      email: data.user.email ?? params.email,
+      fullName: String(data.user.user_metadata?.full_name ?? ''),
+      phone: data.user.phone ?? null,
+      emailConfirmed: Boolean(data.user.email_confirmed_at),
+    };
+
+    await cacheUserLocally(summary);
+    if (adminSession?.role === 'super_admin' || adminSession?.role === 'salesman') {
+      useAuthStore.getState().setBusinessContext(null, null);
+      useAuthStore.getState().setShopEntitlement(null, null, null, false);
+    } else {
+      await loadBusinessForUser(summary.id);
+      const entRes = await refreshActiveShopEntitlement({
+        pullCloud: true,
+        userId: summary.id,
+        business: useAuthStore.getState().business,
+      });
+      if (entRes?.hasLockedShop) {
+        await supabase.auth.signOut().catch(() => undefined);
+        await clearCachedUser();
+        useAuthStore.getState().clearSession();
+        throw new Error(
+          'Your shop login has been locked by KarobarX administrator. Your business data is preserved; contact support.',
+        );
+      }
+    }
+    useAuthStore.getState().setUser(summary, false);
+    return summary;
+  } finally {
+    const latestAdmin = useAdminStore.getState();
+    latestAdmin.setVerifying(false);
+    latestAdmin.setInitialized(true);
   }
-
-  await resetRateLimitBucket('auth_login', emailKey);
-
-  const summary: AuthUserSummary = {
-    id: data.user.id,
-    email: data.user.email ?? params.email,
-    fullName: String(data.user.user_metadata?.full_name ?? ''),
-    phone: data.user.phone ?? null,
-    emailConfirmed: Boolean(data.user.email_confirmed_at),
-  };
-
-  await cacheUserLocally(summary);
-  useAuthStore.getState().setUser(summary, false);
-  await loadBusinessForUser(summary.id);
-  return summary;
 }
 
 /**
@@ -335,6 +581,8 @@ export async function enterLocalOfflineSession(ownerName: string, email?: string
   if (isSupabaseConfigured) {
     throw new Error('Cloud authentication is active. Please sign in with your account.');
   }
+  await clearPersistedAdminSessionState();
+  useAdminStore.getState().setInitialized(true);
   const existing = await getCachedUserLocally();
   const user: AuthUserSummary = existing ?? {
     id: generateId(),
@@ -343,15 +591,21 @@ export async function enterLocalOfflineSession(ownerName: string, email?: string
     phone: null,
     emailConfirmed: true,
   };
-  await cacheUserLocally(user);
-  useAuthStore.getState().setUser(user, true);
+  await cacheUserLocally(user, true);
   await loadBusinessForUser(user.id);
+  await refreshActiveShopEntitlement({
+    pullCloud: false,
+    userId: user.id,
+    business: useAuthStore.getState().business,
+  });
+  useAuthStore.getState().setUser(user, true);
   return user;
 }
 
 export async function sendPasswordResetEmail(email: string): Promise<void> {
   const emailKey = email.trim().toLowerCase() || 'unknown';
   await assertRateLimitNotBlocked('password_reset', emailKey);
+  await invokeServerAuthRateGuard('password_reset', emailKey);
   const rl = await consumeRateLimitAttempt('password_reset', emailKey);
   if (!rl.allowed) {
     throw new Error(`Too many password reset requests. Wait ${rl.retryAfterSeconds}s.`);
@@ -386,16 +640,27 @@ export async function logoutUser(): Promise<void> {
   }
   await clearCachedUser();
   await deleteSecureItem(ACTIVE_BUSINESS_KEY);
+  await clearPersistedAdminSessionState();
   usePosStore.getState().resetCart();
   useAuthStore.getState().clearSession();
   broadcastWebAuthChange();
 }
 
 export async function deleteAccountAndLocalData(): Promise<void> {
+  assertStaffPermission('owner_only', 'deleting the business account');
   const supabase = getSupabase();
   if (supabase) {
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (!sessionData?.session?.user) {
+      throw new Error('Your cloud session has expired. Please sign in again before deleting your account.');
+    }
     const { error } = await supabase.rpc('delete_my_account');
     if (error) {
+      if (/schema cache|PGRST202/i.test(error.message)) {
+        throw new Error(
+          `${error.message} (Verify your authenticated session is active, migrations 0002 & 0013 are applied, and PostgREST schema cache is reloaded.)`,
+        );
+      }
       throw new Error(error.message);
     }
     try {
@@ -405,7 +670,7 @@ export async function deleteAccountAndLocalData(): Promise<void> {
     }
   }
 
-  // Purge local SQLite tables atomically for clean state
+  // Purge all local SQLite user, business, licensing, and security tables atomically
   await withDbTransaction(async (txn) => {
     await txn.execAsync(`
       DELETE FROM sync_outbox;
@@ -436,12 +701,172 @@ export async function deleteAccountAndLocalData(): Promise<void> {
       DELETE FROM customers;
       DELETE FROM business_settings;
       DELETE FROM businesses;
+      DELETE FROM payment_verifications;
+      DELETE FROM payment_orders;
+      DELETE FROM license_renewals;
+      DELETE FROM licenses;
+      DELETE FROM support_tickets;
+      DELETE FROM shop_registrations;
+      DELETE FROM shops;
+      DELETE FROM admin_activity_logs;
+      DELETE FROM security_rate_limits;
+      DELETE FROM security_events;
+      DELETE FROM platform_counters;
     `);
   });
 
   await clearCachedUser();
   await deleteSecureItem(ACTIVE_BUSINESS_KEY);
+  await clearPersistedAdminSessionState();
   usePosStore.getState().resetCart();
   useAuthStore.getState().clearSession();
   broadcastWebAuthChange();
+}
+
+function ownerUnlockPinStorageKey(businessId: string, ownerUserId: string): string {
+  return `${OWNER_UNLOCK_PIN_PREFIX}:${businessId}:${ownerUserId}`;
+}
+
+async function hashOwnerUnlockPin(
+  businessId: string,
+  ownerUserId: string,
+  pin: string,
+): Promise<string> {
+  return Crypto.digestStringAsync(
+    Crypto.CryptoDigestAlgorithm.SHA256,
+    `${businessId}:karobarx-owner:${ownerUserId}:${pin.trim()}`,
+  );
+}
+
+export async function hasOwnerUnlockPin(
+  businessId: string,
+  ownerUserId: string,
+): Promise<boolean> {
+  const stored = await getSecureItem(ownerUnlockPinStorageKey(businessId, ownerUserId));
+  return Boolean(stored && stored.trim().length > 0);
+}
+
+export async function setOwnerUnlockPin(pin: string): Promise<void> {
+  assertStaffPermission('owner_only', 'configuring Owner Security PIN');
+  const state = useAuthStore.getState();
+  const user = state.user;
+  const business = state.business;
+  if (!user || !business || business.owner_id !== user.id) {
+    throw new Error('Active business owner session is required to configure Owner PIN.');
+  }
+  const cleanPin = pin.trim();
+  if (!/^\d{4,6}$/.test(cleanPin)) {
+    throw new Error('Owner Security PIN must be 4 to 6 numeric digits.');
+  }
+  const hash = await hashOwnerUnlockPin(business.id, user.id, cleanPin);
+  await setSecureItem(ownerUnlockPinStorageKey(business.id, user.id), hash);
+}
+
+/**
+ * Verifies the business Owner via Supabase Owner Password (when cloud-connected & online)
+ * or a configured Owner Security PIN before exiting Cashier/Manager restrictions.
+ */
+export async function verifyOwnerAndExitStaffMode(params: {
+  password?: string;
+  ownerPin?: string;
+}): Promise<void> {
+  const state = useAuthStore.getState();
+  const user = state.user;
+  const business = state.business;
+  const prevStaff = state.activeStaff;
+
+  if (!user || !business || business.owner_id !== user.id) {
+    throw new Error('Valid business owner session required.');
+  }
+  if (!prevStaff || prevStaff.role === 'owner') {
+    state.exitStaffMode();
+    return;
+  }
+
+  await assertRateLimitNotBlocked('owner_unlock', business.id);
+
+  const trimmedPin = params.ownerPin?.trim() ?? '';
+  const trimmedPassword = params.password ?? '';
+  let verified = false;
+
+  if (trimmedPin.length > 0) {
+    if (!/^\d{4,6}$/.test(trimmedPin)) {
+      const rl = await consumeRateLimitAttempt('owner_unlock', business.id);
+      if (!rl.allowed) {
+        throw new Error(`Too many Owner unlock attempts. Locked for ${rl.retryAfterSeconds}s.`);
+      }
+      throw new Error(`Enter a valid 4 to 6 digit Owner Security PIN (${rl.remainingAttempts} attempt(s) left).`);
+    }
+    const storedHash = await getSecureItem(ownerUnlockPinStorageKey(business.id, user.id));
+    if (!storedHash) {
+      throw new Error(
+        'No Owner Security PIN is configured for this shop. Verify with your Owner account password.',
+      );
+    }
+    const candidateHash = await hashOwnerUnlockPin(business.id, user.id, trimmedPin);
+    if (candidateHash !== storedHash) {
+      const rl = await consumeRateLimitAttempt('owner_unlock', business.id);
+      if (!rl.allowed) {
+        throw new Error(`Too many invalid Owner unlock attempts. Locked for ${rl.retryAfterSeconds}s.`);
+      }
+      throw new Error(`Invalid Owner Security PIN (${rl.remainingAttempts} attempt(s) left).`);
+    }
+    verified = true;
+  } else if (trimmedPassword.length > 0) {
+    if (!isSupabaseConfigured || state.isOfflineSession || !user.email) {
+      throw new Error(
+        'Cloud password verification is unavailable offline. Enter your configured Owner Security PIN.',
+      );
+    }
+    let online = true;
+    try {
+      const net = await Network.getNetworkStateAsync();
+      online = Boolean(net.isConnected && net.isInternetReachable !== false);
+    } catch {
+      online = false;
+    }
+    if (!online) {
+      throw new Error(
+        'Device is offline. Connect to internet for password verification or enter your Owner Security PIN.',
+      );
+    }
+    const supabase = getSupabase();
+    if (!supabase) {
+      throw new Error('Supabase client is unavailable. Enter your Owner Security PIN.');
+    }
+    const { data, error } = await withAuthTimeout(
+      supabase.auth.signInWithPassword({
+        email: user.email,
+        password: trimmedPassword,
+      }),
+      AUTH_SESSION_TIMEOUT_MS,
+      'Owner password verification timed out.',
+    );
+    if (error || !data.user || data.user.id !== user.id) {
+      const rl = await consumeRateLimitAttempt('owner_unlock', business.id);
+      if (!rl.allowed) {
+        throw new Error(`Too many invalid Owner unlock attempts. Locked for ${rl.retryAfterSeconds}s.`);
+      }
+      throw new Error(`Invalid Owner account password (${rl.remainingAttempts} attempt(s) left).`);
+    }
+    verified = true;
+  } else {
+    throw new Error('Enter your Owner password or Owner Security PIN to return to Owner mode.');
+  }
+
+  if (!verified) {
+    throw new Error('Owner authentication failed.');
+  }
+
+  await resetRateLimitBucket('owner_unlock', business.id);
+  useAuthStore.getState().exitStaffMode();
+  await recordStaffActivity({
+    businessId: business.id,
+    staffId: prevStaff.id,
+    staffName: prevStaff.name,
+    action: 'owner_unlocked',
+    entityType: 'staff_member',
+    entityId: prevStaff.id,
+    description: `Owner verified credentials and exited ${prevStaff.role} mode (${prevStaff.name})`,
+  }).catch(() => undefined);
 }

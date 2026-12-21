@@ -7,22 +7,59 @@ import {
 import {
   assertRateLimitNotBlocked,
   consumeRateLimitAttempt,
+  invokeServerAuthRateGuard,
   recordSecurityEvent,
   resetRateLimitBucket,
 } from '@/services/rateLimitService';
-import { getSupabase, isSupabaseConfigured, SUPABASE_ANON_KEY, SUPABASE_URL } from '@/services/supabase';
+import {
+  getSupabase,
+  getSupabaseProjectRef,
+  isSupabaseConfigured,
+} from '@/services/supabase';
 import type { PlatformRole } from '@/types/database';
 import { generateId, nowIso } from '@/utils/id';
 import { deleteSecureItem, getSecureItem, setSecureItem } from '@/utils/secureStorage';
 
 const ADMIN_SESSION_STORAGE_KEY = 'karobarx_admin_session_v1';
+export const ADMIN_VERIFICATION_TIMEOUT_MS = 10_000;
+let roleSyncInFlight: Promise<AdminSession | null> | null = null;
+
+async function withVerificationTimeout<T>(
+  promise: PromiseLike<T>,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+interface PersistedAdminSession extends AdminSession {
+  projectRef?: string | null;
+}
+
+function readActiveProjectRef(): string | null {
+  return typeof getSupabaseProjectRef === 'function' ? getSupabaseProjectRef() : null;
+}
 
 async function persistAdminSession(session: AdminSession | null): Promise<void> {
   if (!session) {
     await deleteSecureItem(ADMIN_SESSION_STORAGE_KEY);
     return;
   }
-  await setSecureItem(ADMIN_SESSION_STORAGE_KEY, JSON.stringify(session));
+  const payload: PersistedAdminSession = {
+    ...session,
+    projectRef: session.isSandboxMode ? null : readActiveProjectRef(),
+  };
+  await setSecureItem(ADMIN_SESSION_STORAGE_KEY, JSON.stringify(payload));
 }
 
 export function isProductionAdminAuthConfigured(): boolean {
@@ -39,132 +76,232 @@ async function isDeviceOnline(): Promise<boolean> {
 }
 
 async function checkServerAdminLoginRateLimit(emailKey: string): Promise<void> {
-  if (!isSupabaseConfigured || !SUPABASE_URL || !SUPABASE_ANON_KEY || typeof fetch !== 'function') {
-    return;
-  }
-  if (!(await isDeviceOnline())) return;
-
-  try {
-    const res = await fetch(`${SUPABASE_URL}/functions/v1/auth-rate-guard`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        apikey: SUPABASE_ANON_KEY,
-      },
-      body: JSON.stringify({ action: 'admin_login', subject: emailKey }),
-    });
-
-    if (res.status === 429) {
-      const data = (await res.json().catch(() => ({}))) as { retryAfterSeconds?: number; error?: string };
-      const secs = data.retryAfterSeconds ?? 300;
-      throw new Error(data.error || `Too many Admin login attempts on server. Locked for ${secs}s.`);
-    }
-  } catch (err) {
-    // Re-throw explicit server rate-limit rejections; allow auth flow if Edge Function isn't deployed yet
-    if (err instanceof Error && /too many|locked/i.test(err.message)) {
-      throw err;
-    }
-  }
+  await invokeServerAuthRateGuard('admin_login', emailKey);
 }
 
-export async function restoreAdminSession(): Promise<AdminSession | null> {
+export async function clearPersistedAdminSessionState(): Promise<void> {
+  await persistAdminSession(null);
   const store = useAdminStore.getState();
+  store.clearAdminSession();
+  store.setVerificationError(null);
+}
 
-  if (isSupabaseConfigured) {
-    const supabase = getSupabase();
-    if (!supabase) {
-      store.clearAdminSession();
-      return null;
-    }
+/**
+ * Verifies the active Supabase user's platform role directly on the server
+ * (`auth.getUser()` + `public.admin_profiles` / `public.salesmen`) without trusting
+ * locally persisted role values. Bounded by a strict timeout so verification never hangs.
+ */
+export async function syncCloudPlatformRoleForSession(): Promise<AdminSession | null> {
+  if (roleSyncInFlight) return roleSyncInFlight;
 
-    const { data, error } = await supabase.auth.getSession();
-    if (error || !data.session?.user) {
-      await persistAdminSession(null);
-      store.clearAdminSession();
-      return null;
-    }
-
-    const online = await isDeviceOnline();
-    if (online) {
-      const { data: userData, error: userErr } = await supabase.auth.getUser();
-      if (userErr || !userData?.user) {
-        // Distinguish network failure from invalid/expired server JWT
-        const msg = userErr?.message?.toLowerCase() ?? '';
-        const looksOffline = msg.includes('network') || msg.includes('fetch');
-        if (!looksOffline) {
+  const run = (async (): Promise<AdminSession | null> => {
+    const store = useAdminStore.getState();
+    store.setVerifying(true);
+    store.setVerificationError(null);
+    try {
+      if (!isSupabaseConfigured) {
+        const current = store.session;
+        if (current && !current.isSandboxMode) {
           await persistAdminSession(null);
           store.clearAdminSession();
-          return null;
         }
-      } else {
-        try {
-          const resolved = await resolveCloudPlatformRole(userData.user.id, userData.user.email ?? '');
-          if (!resolved) {
-            await persistAdminSession(null);
-            store.clearAdminSession();
-            return null;
-          }
-          store.setSession(resolved);
-          await persistAdminSession(resolved);
-          return resolved;
-        } catch (roleErr) {
-          const roleMsg = roleErr instanceof Error ? roleErr.message.toLowerCase() : '';
-          const roleLooksOffline = roleMsg.includes('network') || roleMsg.includes('fetch');
-          if (!roleLooksOffline) {
-            await persistAdminSession(null);
-            store.clearAdminSession();
-            return null;
-          }
-        }
-      }
-    }
-
-    // Offline read-only fallback ONLY for a previously server-verified non-expired cloud admin session
-    try {
-      const raw = await getSecureItem(ADMIN_SESSION_STORAGE_KEY);
-      if (!raw) {
-        store.clearAdminSession();
         return null;
       }
-      const parsed = JSON.parse(raw) as AdminSession;
-      const expMs = Date.parse(parsed.expiresAt);
+
+      const supabase = getSupabase();
       if (
-        parsed.isSandboxMode ||
-        parsed.userId !== data.session.user.id ||
-        !Number.isFinite(expMs) ||
-        Date.now() >= expMs
+        !supabase ||
+        typeof supabase.auth?.getUser !== 'function' ||
+        typeof supabase.from !== 'function'
       ) {
         await persistAdminSession(null);
         store.clearAdminSession();
         return null;
       }
-      store.setSession(parsed);
+
+      const { data: userData, error: userErr } = await withVerificationTimeout(
+        supabase.auth.getUser(),
+        ADMIN_VERIFICATION_TIMEOUT_MS,
+        'Account verification timed out while confirming Supabase session. Please retry.',
+      );
+      if (userErr || !userData?.user) {
+        const msg = userErr?.message?.toLowerCase() ?? '';
+        const looksOffline = msg.includes('network') || msg.includes('fetch');
+        if (!looksOffline) {
+          await persistAdminSession(null);
+        }
+        store.clearAdminSession();
+        if (userErr?.message) {
+          store.setVerificationError(`Unable to verify session: ${userErr.message}`);
+        }
+        return null;
+      }
+
+      const resolved = await withVerificationTimeout(
+        resolveCloudPlatformRole(userData.user.id, userData.user.email ?? ''),
+        ADMIN_VERIFICATION_TIMEOUT_MS,
+        'Admin role verification timed out while querying Supabase. Please retry.',
+      );
+      if (!resolved) {
+        await persistAdminSession(null);
+        store.clearAdminSession();
+        store.setVerificationError(null);
+        return null;
+      }
+
+      store.setSession(resolved, { serverVerified: true });
+      store.setVerificationError(null);
+      await persistAdminSession(resolved);
+      return resolved;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Unable to verify account role.';
+      const lower = errMsg.toLowerCase();
+      const looksTransient =
+        lower.includes('network') || lower.includes('fetch') || lower.includes('timed out');
+      if (!looksTransient) {
+        await persistAdminSession(null).catch(() => undefined);
+      }
+      const current = useAdminStore.getState();
+      current.clearAdminSession();
+      current.setVerificationError(errMsg);
+      return null;
+    } finally {
+      const latest = useAdminStore.getState();
+      latest.setVerifying(false);
+      latest.setInitialized(true);
+    }
+  })();
+
+  roleSyncInFlight = run.finally(() => {
+    roleSyncInFlight = null;
+  });
+  return roleSyncInFlight;
+}
+
+export async function restoreAdminSession(): Promise<AdminSession | null> {
+  const store = useAdminStore.getState();
+  store.setVerifying(true);
+  store.setVerificationError(null);
+  try {
+    if (isSupabaseConfigured) {
+      const supabase = getSupabase();
+      if (!supabase) {
+        store.clearAdminSession();
+        return null;
+      }
+
+      const { data, error } = await withVerificationTimeout(
+        supabase.auth.getSession(),
+        ADMIN_VERIFICATION_TIMEOUT_MS,
+        'Supabase session check timed out.',
+      );
+      if (error || !data.session?.user) {
+        await persistAdminSession(null);
+        store.clearAdminSession();
+        return null;
+      }
+
+      const online = await isDeviceOnline();
+      if (online) {
+        const { data: userData, error: userErr } = await withVerificationTimeout(
+          supabase.auth.getUser(),
+          ADMIN_VERIFICATION_TIMEOUT_MS,
+          'Supabase user verification timed out.',
+        );
+        if (userErr || !userData?.user) {
+          // Distinguish network failure from invalid/expired server JWT
+          const msg = userErr?.message?.toLowerCase() ?? '';
+          const looksOffline = msg.includes('network') || msg.includes('fetch') || msg.includes('timed out');
+          if (!looksOffline) {
+            await persistAdminSession(null);
+            store.clearAdminSession();
+            return null;
+          }
+        } else {
+          try {
+            const resolved = await withVerificationTimeout(
+              resolveCloudPlatformRole(userData.user.id, userData.user.email ?? ''),
+              ADMIN_VERIFICATION_TIMEOUT_MS,
+              'Admin profile verification timed out.',
+            );
+            if (!resolved) {
+              await persistAdminSession(null);
+              store.clearAdminSession();
+              return null;
+            }
+            store.setSession(resolved, { serverVerified: true });
+            await persistAdminSession(resolved);
+            return resolved;
+          } catch (roleErr) {
+            const roleMsg = roleErr instanceof Error ? roleErr.message.toLowerCase() : '';
+            const roleLooksOffline =
+              roleMsg.includes('network') || roleMsg.includes('fetch') || roleMsg.includes('timed out');
+            if (!roleLooksOffline) {
+              await persistAdminSession(null);
+              store.clearAdminSession();
+              store.setVerificationError(
+                roleErr instanceof Error ? roleErr.message : 'Failed to verify admin profile.',
+              );
+              return null;
+            }
+          }
+        }
+      }
+
+      // Offline read-only fallback ONLY for a previously server-verified non-expired cloud admin session on the active project
+      // Note: serverVerified stays false so offline cache is never trusted for automatic privilege elevation
+      try {
+        const raw = await getSecureItem(ADMIN_SESSION_STORAGE_KEY);
+        if (!raw) {
+          store.clearAdminSession();
+          return null;
+        }
+        const parsed = JSON.parse(raw) as PersistedAdminSession;
+        const currentRef = readActiveProjectRef();
+        const expMs = Date.parse(parsed.expiresAt);
+        if (
+          parsed.isSandboxMode ||
+          (parsed.projectRef && currentRef && parsed.projectRef !== currentRef) ||
+          parsed.userId !== data.session.user.id ||
+          !Number.isFinite(expMs) ||
+          Date.now() >= expMs
+        ) {
+          await persistAdminSession(null);
+          store.clearAdminSession();
+          return null;
+        }
+        store.setSession(parsed, { serverVerified: false });
+        return parsed;
+      } catch {
+        store.clearAdminSession();
+        return null;
+      }
+    }
+
+    // Local Sandbox Preview recovery ONLY when Supabase is NOT configured
+    try {
+      const raw = await getSecureItem(ADMIN_SESSION_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as AdminSession;
+      if (!parsed.isSandboxMode) {
+        await persistAdminSession(null);
+        return null;
+      }
+      const expMs = Date.parse(parsed.expiresAt);
+      if (!Number.isFinite(expMs) || Date.now() >= expMs) {
+        await persistAdminSession(null);
+        store.clearAdminSession();
+        return null;
+      }
+      store.setSession(parsed, { serverVerified: false });
       return parsed;
     } catch {
-      store.clearAdminSession();
       return null;
     }
-  }
-
-  // Local Sandbox Preview recovery ONLY when Supabase is NOT configured
-  try {
-    const raw = await getSecureItem(ADMIN_SESSION_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as AdminSession;
-    if (!parsed.isSandboxMode) {
-      await persistAdminSession(null);
-      return null;
-    }
-    const expMs = Date.parse(parsed.expiresAt);
-    if (!Number.isFinite(expMs) || Date.now() >= expMs) {
-      await persistAdminSession(null);
-      store.clearAdminSession();
-      return null;
-    }
-    store.setSession(parsed);
-    return parsed;
-  } catch {
-    return null;
+  } finally {
+    const latest = useAdminStore.getState();
+    latest.setVerifying(false);
+    latest.setInitialized(true);
   }
 }
 
@@ -181,7 +318,10 @@ export async function resolveCloudPlatformRole(userId: string, email: string): P
     .maybeSingle();
 
   if (adminErr) {
-    throw new Error(`Failed to verify Super Admin profile: ${adminErr.message}`);
+    const schemaHint = /schema cache|PGRST205|42501/i.test(adminErr.message)
+      ? ' (verify migrations 0009–0013 are applied and PostgREST schema cache is reloaded)'
+      : '';
+    throw new Error(`Failed to verify Super Admin profile: ${adminErr.message}${schemaHint}`);
   }
 
   const issuedAt = nowIso();
@@ -207,7 +347,10 @@ export async function resolveCloudPlatformRole(userId: string, email: string): P
     .maybeSingle();
 
   if (salesErr) {
-    throw new Error(`Failed to verify Salesman profile: ${salesErr.message}`);
+    const schemaHint = /schema cache|PGRST205|42501/i.test(salesErr.message)
+      ? ' (verify migrations 0009–0013 are applied and PostgREST schema cache is reloaded)'
+      : '';
+    throw new Error(`Failed to verify Salesman profile: ${salesErr.message}${schemaHint}`);
   }
 
   if (salesmanRow) {
@@ -231,7 +374,6 @@ export async function signInAdminWithSupabase(params: {
 }): Promise<AdminSession> {
   const emailKey = params.email.trim().toLowerCase() || 'unknown';
   await assertRateLimitNotBlocked('admin_login', emailKey);
-  await checkServerAdminLoginRateLimit(emailKey);
 
   const supabase = getSupabase();
   if (!isSupabaseConfigured || !supabase) {
@@ -245,6 +387,7 @@ export async function signInAdminWithSupabase(params: {
     password: params.password,
   });
   if (error || !data.user) {
+    await checkServerAdminLoginRateLimit(emailKey);
     const rl = await consumeRateLimitAttempt('admin_login', emailKey);
     if (!rl.allowed) {
       throw new Error(`Too many Admin login attempts. Locked for ${rl.retryAfterSeconds}s.`);
@@ -268,6 +411,7 @@ export async function signInAdminWithSupabase(params: {
     await supabase.auth.signOut().catch(() => undefined);
     await persistAdminSession(null);
     useAdminStore.getState().clearAdminSession();
+    await checkServerAdminLoginRateLimit(emailKey);
     await consumeRateLimitAttempt('admin_login', emailKey);
     await recordSecurityEvent({
       eventType: 'unauthorized_admin_portal_attempt',
@@ -281,7 +425,10 @@ export async function signInAdminWithSupabase(params: {
   }
 
   await resetRateLimitBucket('admin_login', emailKey);
-  useAdminStore.getState().setSession(session);
+  const adminStore = useAdminStore.getState();
+  adminStore.setSession(session, { serverVerified: true });
+  adminStore.setVerifying(false);
+  adminStore.setInitialized(true);
   await persistAdminSession(session);
   return session;
 }

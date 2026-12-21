@@ -1,6 +1,8 @@
 import { getDatabase, withDbTransaction } from '@/database/sqlite';
 import { enqueueOutbox } from '@/database/repositories/syncRepo';
 import { roundMoney } from '@/features/finance/money';
+import { assertActiveSubscriptionEntitlement } from '@/services/entitlementGuard';
+import { assertStaffPermission } from '@/services/staffPermissionGuard';
 import type { InventoryMovement, InventoryMovementType, Product, ProductCategory } from '@/types/database';
 import { generateId, nowIso } from '@/utils/id';
 
@@ -165,6 +167,8 @@ export async function findDuplicateProduct(params: {
 }
 
 export async function saveProduct(input: SaveProductInput): Promise<Product> {
+  assertActiveSubscriptionEntitlement('saving products');
+  assertStaffPermission('inventory', 'saving or editing products');
   const now = nowIso();
 
   return withDbTransaction(async (txn) => {
@@ -333,6 +337,8 @@ export async function adjustProductStock(params: {
   notes?: string;
   allowNegativeStock: boolean;
 }): Promise<Product> {
+  assertActiveSubscriptionEntitlement('adjusting inventory stock');
+  assertStaffPermission('inventory', 'adjusting inventory stock');
   if (params.quantity <= 0) {
     throw new Error('Adjustment quantity must be greater than zero');
   }
@@ -429,6 +435,8 @@ export async function recordProductLoss(params: {
   notes?: string;
   allowNegativeStock: boolean;
 }): Promise<Product> {
+  assertActiveSubscriptionEntitlement('adjusting inventory stock');
+  assertStaffPermission('inventory', 'recording damaged or expired stock');
   if (params.quantity <= 0) {
     throw new Error('Quantity must be greater than zero');
   }
@@ -520,6 +528,8 @@ export async function recordProductLoss(params: {
 }
 
 export async function softDeleteProduct(businessId: string, productId: string): Promise<void> {
+  assertActiveSubscriptionEntitlement('deleting products');
+  assertStaffPermission('inventory', 'deleting products');
   const now = nowIso();
   await withDbTransaction(async (txn) => {
     const existing = await txn.getFirstAsync<RawProductRow>(

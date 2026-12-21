@@ -6,7 +6,9 @@ import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
+import { PaidModuleGate, useShopEntitlementGuard } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Spacing } from '@/constants/theme';
 import { getCustomerById, saveCustomer } from '@/database/repositories/customerRepo';
 import { partySchema } from '@/features/validation/schemas';
@@ -16,6 +18,7 @@ import { useToastStore } from '@/stores/toastStore';
 
 export default function CustomerFormScreen() {
   const { id } = useLocalSearchParams<{ id?: string }>();
+  const { isLocked, isSuspended, canUsePaidModules } = useShopEntitlementGuard();
   const queryClient = useQueryClient();
   const business = useAuthStore((s) => s.business);
   const showToast = useToastStore((s) => s.show);
@@ -28,6 +31,10 @@ export default function CustomerFormScreen() {
   const [notes, setNotes] = useState('');
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: ['khata', 'pos'],
+    title: 'Customer Management',
+  });
 
   useEffect(() => {
     if (!id) return;
@@ -68,6 +75,12 @@ export default function CustomerFormScreen() {
       setSaving(false);
     }
   };
+
+  if (routeGuard.blocked) return routeGuard.fallback;
+
+  if (isLocked || isSuspended || !canUsePaidModules) {
+    return <PaidModuleGate moduleTitle="Customer Management" requiredPermission={['khata', 'pos']}>{null}</PaidModuleGate>;
+  }
 
   return (
     <Screen title={id ? 'Edit Customer' : 'Add Customer'} showBack>

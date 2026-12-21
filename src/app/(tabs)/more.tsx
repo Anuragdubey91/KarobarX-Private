@@ -58,18 +58,18 @@ export default function MoreHubScreen() {
     {
       title: 'Transactions & Orders',
       items: [
-        { label: t('salesHistory'), sub: 'Invoices, edits, returns & cancelled bills', icon: ReceiptText, color: colors.primary, route: '/sales' },
+        { label: t('salesHistory'), sub: 'Invoices, edits, returns & cancelled bills', icon: ReceiptText, color: colors.primary, route: '/sales', perm: 'pos' },
         { label: 'Quotations / Estimates', sub: 'Create proposals & convert to invoices', icon: FileSpreadsheet, color: colors.info, route: '/quotations', perm: 'quotations' },
         { label: 'Home Deliveries', sub: 'Track dispatch status & convert orders', icon: PackageCheck, color: colors.success, route: '/deliveries', perm: 'deliveries' },
         { label: t('purchases'), sub: 'Supplier bills & stock inward', icon: ShoppingBag, color: colors.info, route: '/purchases', perm: 'purchases' },
-        { label: t('expenses'), sub: 'Daily & monthly shop expenses', icon: Wallet, color: colors.warning, route: '/expenses' },
+        { label: t('expenses'), sub: 'Daily & monthly shop expenses', icon: Wallet, color: colors.warning, route: '/expenses', perm: 'reports' },
       ],
     },
     {
       title: 'Parties & Team',
       items: [
-        { label: t('customers'), sub: 'Customer directory & balances', icon: Users, color: colors.success, route: '/customers' },
-        { label: t('suppliers'), sub: 'Vendor contacts & payables', icon: Truck, color: colors.textSecondary, route: '/suppliers' },
+        { label: t('customers'), sub: 'Customer directory & balances', icon: Users, color: colors.success, route: '/customers', perm: 'khata' },
+        { label: t('suppliers'), sub: 'Vendor contacts & payables', icon: Truck, color: colors.textSecondary, route: '/suppliers', perm: 'purchases' },
         { label: 'Staff & Permissions', sub: 'Manage cashiers, managers & activity logs', icon: ShieldCheck, color: colors.primary, route: '/staff', perm: 'settings' },
         { label: 'Switch Operator (PIN)', sub: activeStaff ? `Active: ${activeStaff.name} (${activeStaff.role})` : 'Sign in with staff PIN or return to Owner', icon: KeyRound, color: colors.info, route: '/staff/login' },
       ],

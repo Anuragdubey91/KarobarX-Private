@@ -9,6 +9,7 @@ import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { BUSINESS_CATEGORIES, CURRENCIES, FINANCIAL_YEARS, GST_RATES } from '@/constants/categories';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { saveBusinessAndSettings } from '@/database/repositories/businessRepo';
@@ -45,6 +46,12 @@ export default function BusinessProfileScreen() {
   const [invoiceFooter, setInvoiceFooter] = useState(settings?.invoice_footer ?? 'Thank you for your business!');
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'settings',
+    title: 'Business Profile',
+  });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   const handleSave = async () => {
     if (!user || !business) return;

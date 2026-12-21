@@ -17,7 +17,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react-native';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
   Modal,
@@ -39,8 +39,10 @@ import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { KeyboardSafeModal } from '@/components/ui/KeyboardSafeModal';
 import { NumericDraftInput } from '@/components/ui/NumericDraftInput';
+import { PaidModuleGate, useShopEntitlementGuard } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
 import { SearchBar } from '@/components/ui/SearchBar';
+import { StaffAccessDeniedScreen } from '@/components/ui/ShopRouteGuard';
 import { VoiceModal } from '@/components/ui/VoiceModal';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { listCustomers } from '@/database/repositories/customerRepo';
@@ -49,6 +51,8 @@ import { listProducts } from '@/database/repositories/productRepo';
 import { createSale, editSale } from '@/database/repositories/salesRepo';
 import { formatMoney, roundMoney } from '@/features/finance/money';
 import {
+  buildCheckoutSnapshotSignature,
+  buildPaymentVerificationSignature,
   CASH_DENOMINATIONS,
   type CashDenominationCounts,
   type CashDenominationValue,
@@ -58,6 +62,7 @@ import {
   calculateSplitPayments,
   type PaymentAllocation,
 } from '@/features/pos/calculator';
+import { generateId } from '@/utils/id';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import { useDebounce } from '@/hooks/useDebounce';
 import { useTranslation } from '@/localization/i18n';
@@ -86,11 +91,14 @@ const QUICK_CASH_NOTES = CASH_DENOMINATIONS;
 export default function PosScreen() {
   const { colors } = useAppTheme();
   const { t } = useTranslation();
+  const { isLocked, isSuspended, canUsePaidModules } = useShopEntitlementGuard();
   const queryClient = useQueryClient();
   const business = useAuthStore((s) => s.business);
   const businessSettings = useAuthStore((s) => s.businessSettings);
   const activeStaff = useAuthStore((s) => s.activeStaff);
   const hasPermission = useAuthStore((s) => s.hasPermission);
+  const canUsePos = hasPermission('pos');
+  const canAddInventory = hasPermission('inventory');
   const showToast = useToastStore((s) => s.show);
   const currency = business?.currency ?? 'INR';
 
@@ -131,6 +139,10 @@ export default function PosScreen() {
   const [bankRef, setBankRef] = useState('');
   const [editReason, setEditReason] = useState('Customer requested modification');
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const checkoutLockRef = useRef(false);
+  const lastPaymentSigRef = useRef('');
+  const lastSnapshotSigRef = useRef('');
+  const checkoutIdempotencyKeyRef = useRef(`pos-sale:${generateId()}`);
 
   const items = usePosStore((s) => s.items);
   const selectedCustomer = usePosStore((s) => s.selectedCustomer);
@@ -321,6 +333,71 @@ export default function PosScreen() {
     [items, gstEnabled, billDiscountType, billDiscountValue, effectivePaidAmount],
   );
 
+  // Reset stale UPI/Card confirmation and regenerate transaction ref whenever cart/payment amounts change
+  const paymentVerificationSig = useMemo(
+    () =>
+      buildPaymentVerificationSignature({
+        payMode,
+        totalAmount: totals.totalAmount,
+        paidAmount: totals.paidAmount,
+        splitCash,
+        splitUpi,
+        splitCard,
+        splitBank,
+        upiVpa: business?.upi_id ?? '',
+      }),
+    [payMode, totals.totalAmount, totals.paidAmount, splitCash, splitUpi, splitCard, splitBank, business?.upi_id],
+  );
+
+  useEffect(() => {
+    if (lastPaymentSigRef.current && lastPaymentSigRef.current !== paymentVerificationSig) {
+      setUpiConfirmed(false);
+      setUpiVerifiedBy(null);
+      setCardConfirmed(false);
+      setUpiTrRef(generateUpiTransactionRef(businessSettings?.invoice_prefix));
+    }
+    lastPaymentSigRef.current = paymentVerificationSig;
+  }, [paymentVerificationSig, businessSettings?.invoice_prefix]);
+
+  const checkoutSnapshotSig = useMemo(
+    () =>
+      buildCheckoutSnapshotSignature({
+        businessId: business?.id ?? '',
+        customerId: selectedCustomer?.id ?? null,
+        items,
+        gstEnabled,
+        billDiscountType,
+        billDiscountValue,
+        payMode,
+        paidAmount: totals.paidAmount,
+        splitCash,
+        splitUpi,
+        splitCard,
+        splitBank,
+      }),
+    [
+      business?.id,
+      selectedCustomer?.id,
+      items,
+      gstEnabled,
+      billDiscountType,
+      billDiscountValue,
+      payMode,
+      totals.paidAmount,
+      splitCash,
+      splitUpi,
+      splitCard,
+      splitBank,
+    ],
+  );
+
+  useEffect(() => {
+    if (lastSnapshotSigRef.current !== checkoutSnapshotSig) {
+      lastSnapshotSigRef.current = checkoutSnapshotSig;
+      checkoutIdempotencyKeyRef.current = `pos-sale:${generateId()}`;
+    }
+  }, [checkoutSnapshotSig]);
+
   // Cash payable component for the Cash Change Calculator
   const cashPayable = useMemo(() => {
     if (payMode === 'cash') return totals.paidAmount;
@@ -365,12 +442,15 @@ export default function PosScreen() {
     setCardRef('');
     setCardConfirmed(false);
     setBankRef('');
+    checkoutIdempotencyKeyRef.current = `pos-sale:${generateId()}`;
   };
 
   const handleTapProduct = (product: Product) => {
     const allowNeg = businessSettings?.allow_negative_stock ?? false;
-    const existing = items.find((i) => i.productId === product.id);
-    const nextQty = roundQuantity((existing?.quantity ?? 0) + 1);
+    const currentInCart = items
+      .filter((i) => i.productId === product.id)
+      .reduce((sum, i) => sum + i.quantity, 0);
+    const nextQty = roundQuantity(currentInCart + 1);
     if (!allowNeg && nextQty > product.current_stock) {
       showToast('warning', `Only ${product.current_stock} ${product.unit} in stock`);
       return;
@@ -430,6 +510,7 @@ export default function PosScreen() {
 
   const handleCheckout = async () => {
     if (!business) return;
+    if (submitting || checkoutLockRef.current) return;
     if (items.length === 0) {
       showToast('warning', 'Add items to cart first');
       return;
@@ -504,10 +585,12 @@ export default function PosScreen() {
       return;
     }
 
+    checkoutLockRef.current = true;
     setSubmitting(true);
     try {
       const details = await createSale({
         businessId: business.id,
+        idempotencyKey: checkoutIdempotencyKeyRef.current,
         customerId: selectedCustomer?.id ?? null,
         customerName: selectedCustomer?.name ?? null,
         items,
@@ -566,9 +649,18 @@ export default function PosScreen() {
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Failed to create bill');
     } finally {
+      checkoutLockRef.current = false;
       setSubmitting(false);
     }
   };
+
+  if (isLocked || isSuspended || !canUsePaidModules) {
+    return <PaidModuleGate moduleTitle="POS Billing">{null}</PaidModuleGate>;
+  }
+
+  if (!canUsePos) {
+    return <StaffAccessDeniedScreen requiredPermission="pos" title={t('posTitle')} />;
+  }
 
   return (
     <Screen
@@ -703,15 +795,19 @@ export default function PosScreen() {
             }
             description={
               search.trim().length > 0
-                ? 'Quickly create this product here and add it directly to your current bill.'
-                : 'Add your first product right here and start billing immediately.'
+                ? canAddInventory
+                  ? 'Quickly create this product here and add it directly to your current bill.'
+                  : 'Ask your Manager or Owner to add new inventory items.'
+                : canAddInventory
+                  ? 'Add your first product right here and start billing immediately.'
+                  : 'Ask your Manager or Owner to add inventory items.'
             }
-            actionLabel={t('addNewProduct')}
-            onAction={() => setQuickAddProductVisible(true)}
+            actionLabel={canAddInventory ? t('addNewProduct') : undefined}
+            onAction={canAddInventory ? () => setQuickAddProductVisible(true) : undefined}
           />
         }
         ListFooterComponent={
-          products.length > 0 && debouncedSearch.trim().length > 0 ? (
+          canAddInventory && products.length > 0 && debouncedSearch.trim().length > 0 ? (
             <Button
               title={`${t('addNewProduct')} "${debouncedSearch.trim()}"`}
               variant="outline"
@@ -1619,18 +1715,20 @@ export default function PosScreen() {
         }}
       />
 
-      <QuickAddProductModal
-        visible={quickAddProductVisible}
-        initialSearchText={search}
-        existingCategories={categories}
-        onClose={() => setQuickAddProductVisible(false)}
-        onProductReady={(product) => {
-          setQuickAddProductVisible(false);
-          setSearch('');
-          setSelectedCategory('All');
-          handleTapProduct(product);
-        }}
-      />
+      {canAddInventory ? (
+        <QuickAddProductModal
+          visible={quickAddProductVisible}
+          initialSearchText={search}
+          existingCategories={categories}
+          onClose={() => setQuickAddProductVisible(false)}
+          onProductReady={(product) => {
+            setQuickAddProductVisible(false);
+            setSearch('');
+            setSelectedCategory('All');
+            handleTapProduct(product);
+          }}
+        />
+      ) : null}
 
       {/* Hold Label Modal */}
       <KeyboardSafeModal

@@ -11,11 +11,13 @@ import { KeyboardSafeModal } from '@/components/ui/KeyboardSafeModal';
 import { SearchBar } from '@/components/ui/SearchBar';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
+  getPlatformPaymentSettings,
   getRenewalDashboardSummary,
   listLicensesWithShopPage,
   listPricingPlans,
   manuallyExtendLicense,
   setLicenseSuspension,
+  updatePlatformPaymentSettings,
   updatePricingPlanPrice,
   type RenewalDashboardSummary,
 } from '@/database/repositories/adminRepo';
@@ -48,6 +50,10 @@ export default function AdminLicensesScreen() {
   const [newPriceText, setNewPriceText] = useState('');
   const [savingPrice, setSavingPrice] = useState(false);
 
+  const [merchantUpiInput, setMerchantUpiInput] = useState('9149155095@ibl');
+  const [merchantNameInput, setMerchantNameInput] = useState('KarobarX Official');
+  const [savingUpi, setSavingUpi] = useState(false);
+
   const [extendTarget, setExtendTarget] = useState<(typeof licenses)[number] | null>(null);
   const [extendDays, setExtendDays] = useState('30');
   const [extendReason, setExtendReason] = useState('');
@@ -63,10 +69,11 @@ export default function AdminLicensesScreen() {
     setLoading(true);
     setLoadError(null);
     try {
-      const [p, l, r] = await Promise.all([
+      const [p, l, r, upiCfg] = await Promise.all([
         listPricingPlans(),
         listLicensesWithShopPage({ page, pageSize: PAGE_SIZE, search }),
         getRenewalDashboardSummary(),
+        getPlatformPaymentSettings().catch(() => null),
       ]);
       setPlans(p);
       setLicenses(l.items);
@@ -75,6 +82,10 @@ export default function AdminLicensesScreen() {
       setDataSource(l.source);
       setCloudWarning(l.warning ?? null);
       setRenewalSummary(r);
+      if (upiCfg) {
+        setMerchantUpiInput(upiCfg.merchant_upi_id);
+        setMerchantNameInput(upiCfg.merchant_name);
+      }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to load licenses');
     } finally {
@@ -89,8 +100,9 @@ export default function AdminLicensesScreen() {
       listPricingPlans(),
       listLicensesWithShopPage({ page, pageSize: PAGE_SIZE, search }),
       getRenewalDashboardSummary(),
+      getPlatformPaymentSettings().catch(() => null),
     ])
-      .then(([p, l, r]) => {
+      .then(([p, l, r, upiCfg]) => {
         if (!active) return;
         setLoadError(null);
         setPlans(p);
@@ -100,6 +112,10 @@ export default function AdminLicensesScreen() {
         setDataSource(l.source);
         setCloudWarning(l.warning ?? null);
         setRenewalSummary(r);
+        if (upiCfg) {
+          setMerchantUpiInput(upiCfg.merchant_upi_id);
+          setMerchantNameInput(upiCfg.merchant_name);
+        }
         setLoading(false);
       })
       .catch((err) => {
@@ -111,6 +127,25 @@ export default function AdminLicensesScreen() {
       active = false;
     };
   }, [page, search, session?.role]);
+
+  const handleSaveMerchantUpi = async () => {
+    if (!session) return;
+    setSavingUpi(true);
+    try {
+      const updated = await updatePlatformPaymentSettings({
+        actor: { id: session.userId, label: session.fullName, role: session.role },
+        merchantUpiId: merchantUpiInput,
+        merchantName: merchantNameInput,
+      });
+      setMerchantUpiInput(updated.merchant_upi_id);
+      setMerchantNameInput(updated.merchant_name);
+      showToast('success', `Subscription UPI saved: ${updated.merchant_upi_id}`);
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Unable to save subscription UPI ID');
+    } finally {
+      setSavingUpi(false);
+    }
+  };
 
   const handleSavePlanPrice = async () => {
     if (!editingPlan || !session) return;
@@ -234,6 +269,34 @@ export default function AdminLicensesScreen() {
               </View>
             ))}
           </View>
+        </Card>
+
+        {/* Subscription Receiving UPI Settings */}
+        <Card>
+          <Text style={[Typography.h3, { color: colors.textPrimary, marginBottom: 4 }]}>
+            Subscription Receiving UPI Setting
+          </Text>
+          <Text style={{ fontSize: 12, color: colors.textMuted, marginBottom: 10 }}>
+            Verified merchant VPA displayed in Shopkeeper Subscription QR & checked during payment approval.
+          </Text>
+          <Input
+            label="Platform Merchant UPI ID *"
+            value={merchantUpiInput}
+            onChangeText={setMerchantUpiInput}
+            placeholder="9149155095@ibl"
+            autoCapitalize="none"
+          />
+          <Input
+            label="Payee Display Name"
+            value={merchantNameInput}
+            onChangeText={setMerchantNameInput}
+            placeholder="KarobarX Official"
+          />
+          <Button
+            title="Save Subscription UPI ID"
+            onPress={handleSaveMerchantUpi}
+            loading={savingUpi}
+          />
         </Card>
 
         {/* Renewal Dashboard Summary */}

@@ -4,6 +4,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Card } from '@/components/ui/Card';
 import { LogoMark } from '@/components/ui/LogoMark';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { useAppTheme } from '@/hooks/useAppTheme';
 
@@ -11,6 +12,13 @@ export default function LegalScreen() {
   const { colors } = useAppTheme();
   const { tab = 'about' } = useLocalSearchParams<{ tab?: 'privacy' | 'terms' | 'about' }>();
   const [active, setActive] = useState<'privacy' | 'terms' | 'about'>(tab);
+  const routeGuard = useShopRouteGuard({
+    allowWithoutBusiness: true,
+    allowWhenSuspended: true,
+    title: 'Legal & About',
+  });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   return (
     <Screen title="Legal & About" showBack keyboardSafe={false}>

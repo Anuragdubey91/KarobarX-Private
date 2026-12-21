@@ -76,18 +76,25 @@ export default function AdminAppUpdatesScreen() {
         setActiveRelease(current);
         setLoading(false);
       })
-      .catch(() => {
-        if (active) setLoading(false);
+      .catch((err) => {
+        if (active) {
+          setLoading(false);
+          showToast('error', err instanceof Error ? err.message : 'Unable to load releases');
+        }
       });
     return () => {
       active = false;
     };
-  }, [session?.role]);
+  }, [session?.role, showToast]);
 
   const handlePublish = async () => {
     if (!session) return;
     if ((releaseChannel === 'apk' || requiresNativeApk) && !isValidApkDownloadUrl(apkUrl)) {
       showToast('error', 'Provide a valid official HTTPS APK download URL');
+      return;
+    }
+    if ((releaseChannel === 'apk' || requiresNativeApk) && !/^[a-f0-9]{64}$/i.test(apkSha256.trim())) {
+      showToast('error', 'Provide a valid 64-character SHA-256 checksum for native APK releases');
       return;
     }
     setPublishing(true);

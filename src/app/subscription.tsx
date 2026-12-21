@@ -1,5 +1,5 @@
-import { router } from 'expo-router';
-import { CheckCircle2, Clock, DownloadCloud, LifeBuoy, RefreshCw, ShieldCheck } from 'lucide-react-native';
+import { router, type Href } from 'expo-router';
+import { CheckCircle2, Clock, DownloadCloud, LifeBuoy, LogOut, RefreshCw, ShieldCheck } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Svg, { Rect } from 'react-native-svg';
@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { Screen } from '@/components/ui/Screen';
+import { ShopRouteGuard, StaffAccessDeniedScreen } from '@/components/ui/ShopRouteGuard';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
   confirmPaymentOrderPriceChange,
@@ -23,7 +24,9 @@ import {
   submitShopRegistration,
   syncPendingPaymentOrders,
 } from '@/database/repositories/adminRepo';
-import { pullShopkeeperCloudEntitlement } from '@/services/adminCloudService';
+import { pullShopkeeperCloudEntitlement, pullShopkeeperCloudEntitlementForAccount } from '@/services/adminCloudService';
+import { logoutUser, refreshActiveShopEntitlement } from '@/services/authService';
+import { isSupabaseConfigured } from '@/services/supabase';
 import { formatMoney } from '@/features/finance/money';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import {
@@ -45,17 +48,19 @@ import type {
   SupportTicketRecord,
 } from '@/types/database';
 
-const PLATFORM_MERCHANT_UPI_FALLBACK = 'karobarx.official@upi';
+const PLATFORM_MERCHANT_UPI_FALLBACK = '9149155095@ibl';
 
 export default function ShopSubscriptionAndUpdatesScreen() {
   const { colors } = useAppTheme();
   const showToast = useToastStore((s) => s.show);
   const business = useAuthStore((s) => s.business);
   const user = useAuthStore((s) => s.user);
+  const activeStaff = useAuthStore((s) => s.activeStaff);
   const installedMeta = getInstalledAppMetadata();
 
   const [shop, setShop] = useState<ShopRecord | null>(null);
   const [plans, setPlans] = useState<PricingPlanRecord[]>([]);
+  const [serverUpiVpa, setServerUpiVpa] = useState<string>(PLATFORM_MERCHANT_UPI_FALLBACK);
   const [orders, setOrders] = useState<PaymentOrderRecord[]>([]);
   const [tickets, setTickets] = useState<SupportTicketRecord[]>([]);
   const [latestLic, setLatestLic] = useState<Awaited<ReturnType<typeof listShopsWithLicenseStatus>>[number]['latestLicense']>(null);
@@ -107,7 +112,10 @@ export default function ShopSubscriptionAndUpdatesScreen() {
   }, [business, user]);
 
   const loadData = useCallback(async () => {
-    await refreshPricingPlansFromSupabase().catch(() => undefined);
+    const refreshRes = await refreshPricingPlansFromSupabase().catch(() => null);
+    if (refreshRes?.serverVpa) {
+      setServerUpiVpa(refreshRes.serverVpa);
+    }
     await syncPendingPaymentOrders().catch(() => undefined);
     const [planList, resolved] = await Promise.all([listPricingPlans(), resolveShopAndLicense()]);
     setPlans(planList);
@@ -132,35 +140,37 @@ export default function ShopSubscriptionAndUpdatesScreen() {
       setActiveOrder((prev) =>
         prev ? nextOrders.find((o) => o.id === prev.id) ?? prev : null,
       );
+    } else if (user?.id) {
+      await pullShopkeeperCloudEntitlementForAccount({
+        ownerUserId: user.id,
+        businessId: business?.id ?? null,
+      }).catch(() => undefined);
     }
-  }, [resolveShopAndLicense]);
+    await refreshActiveShopEntitlement({
+      pullCloud: false,
+      userId: user?.id ?? null,
+      business,
+    }).catch(() => undefined);
+  }, [business, resolveShopAndLicense, user]);
 
   useEffect(() => {
     let active = true;
     (async () => {
-      await refreshPricingPlansFromSupabase().catch(() => undefined);
-      await syncPendingPaymentOrders().catch(() => undefined);
-      const [planList, resolved] = await Promise.all([listPricingPlans(), resolveShopAndLicense()]);
       if (!active) return;
-      setPlans(planList);
-      setShop(resolved.shop);
-      setLatestLic(resolved.latestLicense);
-      if (resolved.shop) {
-        const [detail, tList] = await Promise.all([
-          getShopFullDetail(resolved.shop.id),
-          listSupportTickets(resolved.shop.id),
-        ]);
-        if (!active) return;
-        setOrders(detail?.orders ?? []);
-        setTickets(tList);
-      }
+      await loadData();
     })();
     return () => {
       active = false;
     };
-  }, [resolveShopAndLicense]);
+  }, [loadData]);
 
-  const entitlement = useMemo(() => evaluateShopEntitlement(shop, latestLic), [latestLic, shop]);
+  const entitlement = useMemo(
+    () =>
+      evaluateShopEntitlement(shop, latestLic, undefined, {
+        allowOfflineWorkspaceFallback: !isSupabaseConfigured,
+      }),
+    [latestLic, shop],
+  );
 
   const upiUri = useMemo(() => {
     if (
@@ -184,7 +194,7 @@ export default function ShopSubscriptionAndUpdatesScreen() {
       const ord = await createPaymentOrder({
         shopId: shop.id,
         planId: plan.id,
-        merchantUpiId: PLATFORM_MERCHANT_UPI_FALLBACK,
+        merchantUpiId: serverUpiVpa || PLATFORM_MERCHANT_UPI_FALLBACK,
         isRenewal: Boolean(latestLic),
       });
       setActiveOrder(ord);
@@ -283,8 +293,22 @@ export default function ShopSubscriptionAndUpdatesScreen() {
     }
   };
 
+  const isAccountSuspended =
+    shop?.account_status === 'suspended' ||
+    shop?.login_status === 'locked' ||
+    entitlement.effectiveStatus === 'suspended';
+
+  if (activeStaff && activeStaff.role !== 'owner') {
+    return (
+      <ShopRouteGuard allowWithoutBusiness allowWhenSuspended title="Plan & Billing">
+        <StaffAccessDeniedScreen requiredPermission="owner_only" title="Plan & Billing" />
+      </ShopRouteGuard>
+    );
+  }
+
   return (
-    <Screen title="Plan, License & Updates" showBack>
+    <ShopRouteGuard allowWithoutBusiness allowWhenSuspended title="Plan, License & Updates">
+      <Screen title="Plan, License & Updates" showBack={!isAccountSuspended}>
       <KeyboardAwareScrollView contentContainerStyle={styles.scroll}>
         {/* Current License & Trial Status */}
         <Card style={{ marginBottom: Spacing.md }}>
@@ -315,6 +339,28 @@ export default function ShopSubscriptionAndUpdatesScreen() {
           <Text style={{ fontSize: 11, color: colors.textMuted, marginTop: 4 }}>
             Your billing, inventory, and khata records are always preserved locally and in cloud backups.
           </Text>
+          <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
+            <Button
+              title="Export Backup"
+              variant="outline"
+              size="sm"
+              onPress={() => router.push('/settings/backup-export' as Href)}
+              style={{ flex: 1 }}
+            />
+            {isAccountSuspended ? (
+              <Button
+                title="Sign Out"
+                variant="ghost"
+                size="sm"
+                icon={<LogOut size={14} color={colors.danger} />}
+                onPress={async () => {
+                  await logoutUser();
+                  router.replace('/(auth)/login');
+                }}
+                style={{ flex: 1 }}
+              />
+            ) : null}
+          </View>
         </Card>
 
         {/* Official Private Version Plans */}
@@ -615,7 +661,8 @@ export default function ShopSubscriptionAndUpdatesScreen() {
         />
         <ScrollView />
       </KeyboardAwareScrollView>
-    </Screen>
+      </Screen>
+    </ShopRouteGuard>
   );
 }
 

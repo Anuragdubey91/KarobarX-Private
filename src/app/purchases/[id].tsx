@@ -10,6 +10,7 @@ import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
 import { KeyboardSafeModal } from '@/components/ui/KeyboardSafeModal';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import {
@@ -38,12 +39,18 @@ export default function PurchaseDetailScreen() {
   const [payMethod, setPayMethod] = useState<PaymentMethod>('cash');
   const [returnConfirm, setReturnConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'purchases',
+    title: 'Purchase Details',
+  });
 
   const { data: details, isLoading } = useQuery({
     queryKey: ['purchase-detail', id],
     queryFn: () => getPurchaseDetails(id),
-    enabled: Boolean(id),
+    enabled: Boolean(id && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   const handlePay = async () => {
     if (!business || !details) return;

@@ -436,7 +436,7 @@ export function buildQuotationHtml(
     <body>
       <div class="header">
         <div style="display:flex;align-items:center;gap:10px;">
-          ${logoDataUri ? `<img src="${logoDataUri}" style="width:42px;height:42px;object-fit:contain;border-radius:6px;" />` : ''}
+          ${sanitizeLogoSrc(logoDataUri) ? `<img src="${sanitizeLogoSrc(logoDataUri)}" style="width:42px;height:42px;object-fit:contain;border-radius:6px;" />` : ''}
           <div>
             <h1 class="shop">${escapeHtml(business.name)}</h1>
             <div>Ph: ${escapeHtml(business.phone)}${business.gstin ? ` • GSTIN: ${escapeHtml(business.gstin)}` : ''}</div>
@@ -831,7 +831,9 @@ function csvCell(value: string | number | null | undefined): string {
   if (typeof value === 'number') {
     return Number.isFinite(value) ? String(value) : '0';
   }
-  return `"${String(value).replace(/"/g, '""')}"`;
+  const raw = String(value);
+  const safe = /^[=+\-@\t\r]/.test(raw.trimStart()) ? `'${raw}` : raw;
+  return `"${safe.replace(/"/g, '""')}"`;
 }
 
 export function buildReportHtml(

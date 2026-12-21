@@ -7,6 +7,7 @@ import { Badge, Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Screen } from '@/components/ui/Screen';
 import { SearchBar } from '@/components/ui/SearchBar';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { ListSkeleton } from '@/components/ui/Skeleton';
 import { Radii, Spacing, Typography } from '@/constants/theme';
 import { listPurchases } from '@/database/repositories/purchaseRepo';
@@ -22,6 +23,10 @@ export default function PurchasesListScreen() {
   const currency = business?.currency ?? 'INR';
   const [search, setSearch] = useState('');
   const debounced = useDebounce(search, 160);
+  const routeGuard = useShopRouteGuard({
+    requiredPermission: 'purchases',
+    title: 'Purchases',
+  });
 
   const {
     data: purchases = [],
@@ -31,8 +36,10 @@ export default function PurchasesListScreen() {
   } = useQuery({
     queryKey: ['purchases', business?.id, debounced],
     queryFn: () => listPurchases(business!.id, debounced),
-    enabled: Boolean(business?.id),
+    enabled: Boolean(business?.id && !routeGuard.blocked),
   });
+
+  if (routeGuard.blocked) return routeGuard.fallback;
 
   return (
     <Screen

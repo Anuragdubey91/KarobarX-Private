@@ -235,3 +235,69 @@ export function calculatePosTotals(input: PosTotalsInput): PosTotalsResult {
     estimatedProfit,
   };
 }
+
+/**
+ * Computes a deterministic signature of all checkout terms that invalidate prior
+ * UPI/card payment confirmations when changed (prevents stale confirmation reuse).
+ */
+export function buildPaymentVerificationSignature(params: {
+  payMode: string;
+  totalAmount: number;
+  paidAmount: number;
+  splitCash: string;
+  splitUpi: string;
+  splitCard: string;
+  splitBank: string;
+  upiVpa: string;
+}): string {
+  return JSON.stringify({
+    payMode: params.payMode,
+    totalAmount: roundMoney(params.totalAmount),
+    paidAmount: roundMoney(params.paidAmount),
+    splitCash: params.splitCash.trim(),
+    splitUpi: params.splitUpi.trim(),
+    splitCard: params.splitCard.trim(),
+    splitBank: params.splitBank.trim(),
+    upiVpa: params.upiVpa.trim().toLowerCase(),
+  });
+}
+
+/**
+ * Computes a deterministic snapshot key inputs signature so repeated checkout taps on the
+ * unchanged bill reuse the same idempotency key while any cart/payment edit rotates it.
+ */
+export function buildCheckoutSnapshotSignature(params: {
+  businessId: string;
+  customerId: string | null;
+  items: Pick<PosCartItemInput, 'productId' | 'quantity' | 'unitPrice' | 'discountAmount' | 'taxRate'>[];
+  gstEnabled: boolean;
+  billDiscountType: 'flat' | 'percent';
+  billDiscountValue: number;
+  payMode: string;
+  paidAmount: number;
+  splitCash: string;
+  splitUpi: string;
+  splitCard: string;
+  splitBank: string;
+}): string {
+  return JSON.stringify({
+    businessId: params.businessId,
+    customerId: params.customerId,
+    items: params.items.map((i) => ({
+      productId: i.productId,
+      quantity: i.quantity,
+      unitPrice: roundMoney(i.unitPrice),
+      discountAmount: roundMoney(i.discountAmount ?? 0),
+      taxRate: i.taxRate,
+    })),
+    gstEnabled: params.gstEnabled,
+    billDiscountType: params.billDiscountType,
+    billDiscountValue: params.billDiscountValue,
+    payMode: params.payMode,
+    paidAmount: roundMoney(params.paidAmount),
+    splitCash: params.splitCash.trim(),
+    splitUpi: params.splitUpi.trim(),
+    splitCard: params.splitCard.trim(),
+    splitBank: params.splitBank.trim(),
+  });
+}

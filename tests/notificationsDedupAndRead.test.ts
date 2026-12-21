@@ -390,7 +390,8 @@ describe('KarobarX Notification Deduplication, Mark Read Persistence & Sync', ()
       amount: 15015,
     });
 
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const { toDateInputString } = require('@/utils/date') as typeof import('@/utils/date');
+    const todayStr = toDateInputString();
     // Simulate a legacy read row created before event_key column existed
     await db.runAsync(
       `INSERT INTO notifications (

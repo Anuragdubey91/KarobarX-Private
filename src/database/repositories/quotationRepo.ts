@@ -5,6 +5,8 @@ import {
 } from '@/database/repositories/salesRepo';
 import { enqueueOutbox } from '@/database/repositories/syncRepo';
 import { roundMoney, subtractMoney } from '@/features/finance/money';
+import { assertActiveSubscriptionEntitlement } from '@/services/entitlementGuard';
+import { assertStaffPermission } from '@/services/staffPermissionGuard';
 import {
   calculatePosTotals,
   type PaymentAllocation,
@@ -52,6 +54,8 @@ export interface CreateQuotationInput {
  * Creates a quotation/estimate WITHOUT deducting inventory or creating ledger entries.
  */
 export async function createQuotation(input: CreateQuotationInput): Promise<QuotationDetails> {
+  assertActiveSubscriptionEntitlement('creating quotations');
+  assertStaffPermission('quotations', 'creating quotations');
   if (input.items.length === 0) {
     throw new Error('Add at least one item to create a quotation.');
   }
@@ -231,6 +235,8 @@ export async function updateQuotationStatus(
   quotationId: string,
   status: Exclude<QuotationStatus, 'converted'>,
 ): Promise<void> {
+  assertActiveSubscriptionEntitlement('updating quotation status');
+  assertStaffPermission('quotations', 'updating quotation status');
   const now = nowIso();
   await withDbTransaction(async (txn) => {
     const row = await txn.getFirstAsync<RawQuotationRow>(
@@ -279,6 +285,8 @@ export async function convertQuotationToInvoice(params: {
   staffId?: string | null;
   staffName?: string | null;
 }): Promise<SaleDetails> {
+  assertStaffPermission('quotations', 'converting quotation to invoice');
+  assertStaffPermission('pos', 'converting quotation to invoice');
   return withDbTransaction(
     async (txn) => {
       const row = await txn.getFirstAsync<RawQuotationRow>(

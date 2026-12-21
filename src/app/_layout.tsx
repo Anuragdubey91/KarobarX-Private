@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { Stack } from 'expo-router';
+import { router, Stack, useGlobalSearchParams, usePathname } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useState } from 'react';
@@ -7,13 +7,17 @@ import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-nati
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { LogoMark } from '@/components/ui/LogoMark';
+import { StaffAccessDeniedScreen } from '@/components/ui/ShopRouteGuard';
 import { ToastHost } from '@/components/ui/ToastHost';
 import { AppUpdatePromptModal } from '@/components/updates/AppUpdatePromptModal';
 import { getDatabase, isOpfsLockError, OpfsMultiTabLockError } from '@/database/sqlite';
+import { resolveShopkeeperRouteAccess } from '@/features/auth/authRouting';
 import { useAppTheme } from '@/hooks/useAppTheme';
 import { useNetworkSync } from '@/hooks/useNetworkSync';
 import { loadActiveUserBusinessContext, restoreAuthSession } from '@/services/authService';
 import { setupNotificationsAsync } from '@/services/notificationService';
+import { useAdminStore } from '@/stores/adminStore';
+import { useAuthStore } from '@/stores/authStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 
 SplashScreen.preventAutoHideAsync().catch(() => undefined);
@@ -28,13 +32,62 @@ const queryClient = new QueryClient({
 });
 
 function AppShell() {
-  const { isDark } = useAppTheme();
+  const { isDark, colors } = useAppTheme();
   useNetworkSync();
+
+  const pathname = usePathname();
+  const searchParams = useGlobalSearchParams<{ mode?: string | string[] }>();
+  const settingsHydrated = useSettingsStore((s) => s.hydrated);
+  const hasSeenOnboarding = useSettingsStore((s) => s.hasSeenOnboarding);
+  const authInitialized = useAuthStore((s) => s.initialized);
+  const user = useAuthStore((s) => s.user);
+  const business = useAuthStore((s) => s.business);
+  const activeShop = useAuthStore((s) => s.activeShop);
+  const entitlement = useAuthStore((s) => s.entitlement);
+  const activeStaff = useAuthStore((s) => s.activeStaff);
+  const isOfflineSession = useAuthStore((s) => s.isOfflineSession);
+  const adminInitialized = useAdminStore((s) => s.initialized);
+  const adminVerifying = useAdminStore((s) => s.verifying);
+  const adminServerVerified = useAdminStore((s) => s.serverVerified);
+  const adminSession = useAdminStore((s) => s.session);
+  const isAdminSessionExpired = useAdminStore((s) => s.isSessionExpired);
+
+  const routeAccess = resolveShopkeeperRouteAccess({
+    pathname,
+    searchParams,
+    settingsHydrated,
+    hasSeenOnboarding,
+    authInitialized,
+    adminInitialized,
+    adminVerifying,
+    adminServerVerified,
+    adminSession,
+    adminSessionExpired: isAdminSessionExpired(),
+    user,
+    business,
+    activeShop,
+    entitlement,
+    activeStaff,
+    isOfflineSession,
+  });
+
+  useEffect(() => {
+    if (routeAccess.redirectHref) {
+      router.replace(routeAccess.redirectHref);
+    }
+  }, [routeAccess.redirectHref]);
 
   return (
     <>
       <StatusBar style={isDark ? 'light' : 'dark'} />
       <Stack screenOptions={{ headerShown: false, animation: 'slide_from_right' }} />
+      {routeAccess.redirectHref ? (
+        <View style={[StyleSheet.absoluteFill, { backgroundColor: colors.background, zIndex: 40 }]} />
+      ) : routeAccess.deniedPermission ? (
+        <View style={[StyleSheet.absoluteFill, { backgroundColor: colors.background, zIndex: 40 }]}>
+          <StaffAccessDeniedScreen requiredPermission={routeAccess.deniedPermission} />
+        </View>
+      ) : null}
       <AppUpdatePromptModal />
       <ToastHost />
     </>

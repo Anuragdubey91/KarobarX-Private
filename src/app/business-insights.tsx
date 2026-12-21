@@ -34,7 +34,9 @@ import { Badge, Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Input } from '@/components/ui/Input';
 import { KeyboardAwareScrollView } from '@/components/ui/KeyboardAwareScrollView';
+import { PaidModuleGate, useShopEntitlementGuard } from '@/components/ui/PaidModuleGate';
 import { Screen } from '@/components/ui/Screen';
+import { useShopRouteGuard } from '@/components/ui/ShopRouteGuard';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { SyncStatusPill } from '@/components/ui/SyncStatusPill';
 import { Radii, Spacing, Typography } from '@/constants/theme';
@@ -66,8 +68,10 @@ const CATEGORY_ICONS: Record<InsightCategoryId, typeof TrendingUp> = {
 
 export default function BusinessInsightsScreen() {
   const { colors } = useAppTheme();
+  const { isLocked, isSuspended, canUsePaidModules } = useShopEntitlementGuard();
   const business = useAuthStore((s) => s.business);
   const activeStaff = useAuthStore((s) => s.activeStaff);
+  const routeGuard = useShopRouteGuard({ title: 'Business Insights' });
   const syncState = useAuthStore((s) => s.syncState);
   const pendingSyncCount = useAuthStore((s) => s.pendingSyncCount);
   const lastSyncedAt = useAuthStore((s) => s.lastSyncedAt);
@@ -189,6 +193,12 @@ export default function BusinessInsightsScreen() {
         return colors.textPrimary;
     }
   };
+
+  if (routeGuard.blocked) return routeGuard.fallback;
+
+  if (isLocked || isSuspended || !canUsePaidModules) {
+    return <PaidModuleGate moduleTitle="Business Insights">{null}</PaidModuleGate>;
+  }
 
   return (
     <Screen
