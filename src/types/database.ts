@@ -692,6 +692,8 @@ export interface ShopRecord {
   trial_started_at: string | null;
   trial_expires_at: string | null;
   device_fingerprint: string | null;
+  sync_status?: SyncStatus;
+  sync_error?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -718,6 +720,8 @@ export interface ShopRegistrationRecord {
   reviewed_by: string | null;
   reviewed_at: string | null;
   rejection_reason: string | null;
+  sync_status?: SyncStatus;
+  sync_error?: string | null;
   created_at: string;
   updated_at: string;
 }

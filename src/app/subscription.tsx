@@ -1,5 +1,5 @@
 import { router, type Href } from 'expo-router';
-import { CheckCircle2, Clock, DownloadCloud, LifeBuoy, LogOut, RefreshCw, ShieldCheck } from 'lucide-react-native';
+import { CheckCircle2, Clock, CloudOff, DownloadCloud, LifeBuoy, LogOut, RefreshCw, ShieldCheck } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Svg, { Rect } from 'react-native-svg';
@@ -15,6 +15,7 @@ import {
   createPaymentOrder,
   createSupportTicket,
   getCurrentActiveAppRelease,
+  getPaymentOrderById,
   getShopFullDetail,
   listPricingPlans,
   listShopsWithLicenseStatus,
@@ -23,6 +24,8 @@ import {
   submitPaymentOrderProof,
   submitShopRegistration,
   syncPendingPaymentOrders,
+  syncPendingShopRegistrations,
+  type PaymentOrderSyncResult,
 } from '@/database/repositories/adminRepo';
 import { pullShopkeeperCloudEntitlement, pullShopkeeperCloudEntitlementForAccount } from '@/services/adminCloudService';
 import { logoutUser, refreshActiveShopEntitlement } from '@/services/authService';
@@ -77,15 +80,30 @@ export default function ShopSubscriptionAndUpdatesScreen() {
 
   const [updateEval, setUpdateEval] = useState<UpdateEvaluationResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [syncingCloud, setSyncingCloud] = useState(false);
+  const [cloudSyncNotice, setCloudSyncNotice] = useState<string | null>(null);
 
   const resolveShopAndLicense = useCallback(async () => {
-    const allShops = await listShopsWithLicenseStatus();
-    const matched = allShops.find(
+    let allShops = await listShopsWithLicenseStatus();
+    let matched = allShops.find(
       (s) =>
         (business && s.shop.business_id === business.id) ||
         (business && s.shop.phone === business.phone) ||
         (user && s.shop.owner_user_id === user.id),
     );
+    if (!matched && user?.id) {
+      await pullShopkeeperCloudEntitlementForAccount({
+        ownerUserId: user.id,
+        businessId: business?.id ?? null,
+      }).catch(() => false);
+      allShops = await listShopsWithLicenseStatus();
+      matched = allShops.find(
+        (s) =>
+          (business && s.shop.business_id === business.id) ||
+          (business && s.shop.phone === business.phone) ||
+          s.shop.owner_user_id === user.id,
+      );
+    }
     if (matched) {
       return { shop: matched.shop, latestLicense: matched.latestLicense };
     }
@@ -111,13 +129,23 @@ export default function ShopSubscriptionAndUpdatesScreen() {
     return { shop: created.shop, latestLicense: null };
   }, [business, user]);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (): Promise<PaymentOrderSyncResult | null> => {
     const refreshRes = await refreshPricingPlansFromSupabase().catch(() => null);
     if (refreshRes?.serverVpa) {
       setServerUpiVpa(refreshRes.serverVpa);
     }
-    await syncPendingPaymentOrders().catch(() => undefined);
     const [planList, resolved] = await Promise.all([listPricingPlans(), resolveShopAndLicense()]);
+    const syncRes = await syncPendingPaymentOrders().catch(
+      (err): PaymentOrderSyncResult => ({
+        status: 'partial',
+        synced: 0,
+        mismatched: 0,
+        skipped: 0,
+        mismatchedOrders: [],
+        error: err instanceof Error ? err.message : 'Unable to sync payment orders to cloud.',
+      }),
+    );
+
     setPlans(planList);
     setShop(resolved.shop);
     setLatestLic(resolved.latestLicense);
@@ -140,6 +168,22 @@ export default function ShopSubscriptionAndUpdatesScreen() {
       setActiveOrder((prev) =>
         prev ? nextOrders.find((o) => o.id === prev.id) ?? prev : null,
       );
+
+      const unsyncedCount = nextOrders.filter(
+        (o) =>
+          o.payment_status !== 'verified' &&
+          o.payment_status !== 'rejected' &&
+          o.sync_status !== 'synced',
+      ).length;
+      if (unsyncedCount > 0 || refreshedMatch?.shop.sync_status === 'failed') {
+        setCloudSyncNotice(
+          syncRes.error ||
+            refreshedMatch?.shop.sync_error ||
+            `${unsyncedCount} payment request(s) saved locally and awaiting cloud upload.`,
+        );
+      } else {
+        setCloudSyncNotice(null);
+      }
     } else if (user?.id) {
       await pullShopkeeperCloudEntitlementForAccount({
         ownerUserId: user.id,
@@ -151,6 +195,7 @@ export default function ShopSubscriptionAndUpdatesScreen() {
       userId: user?.id ?? null,
       business,
     }).catch(() => undefined);
+    return syncRes;
   }, [business, resolveShopAndLicense, user]);
 
   useEffect(() => {
@@ -201,13 +246,29 @@ export default function ShopSubscriptionAndUpdatesScreen() {
       setAmountInput(String(ord.expected_amount));
       setUtrInput('');
       setPayerDetails('');
-      await loadData();
-      showToast(
-        ord.sync_validation_status === 'awaiting_server_validation' ? 'warning' : 'info',
+      const syncRes = await loadData();
+      const latest = await getPaymentOrderById(ord.id);
+      if (
+        latest?.sync_validation_status === 'awaiting_server_validation' ||
         ord.sync_validation_status === 'awaiting_server_validation'
-          ? `Order ${ord.order_id} created offline (awaiting server pricing check). Reconnect before submitting payment.`
-          : `Order ${ord.order_id} created. Pay ₹${ord.expected_amount} and submit UTR.`,
-      );
+      ) {
+        showToast(
+          'warning',
+          `Order ${ord.order_id} created offline (awaiting server pricing check). Reconnect before submitting payment.`,
+        );
+      } else if (latest?.sync_validation_status === 'price_mismatch_confirmation_required') {
+        showToast(
+          'warning',
+          latest.price_change_note || 'Server price updated. Confirm new amount before paying.',
+        );
+      } else if (latest?.sync_status === 'failed') {
+        showToast(
+          'warning',
+          latest.price_change_note || syncRes?.error || `Order ${ord.order_id} saved locally; cloud sync pending.`,
+        );
+      } else {
+        showToast('info', `Order ${ord.order_id} created. Pay ₹${ord.expected_amount} and submit UTR.`);
+      }
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Unable to create order');
     }
@@ -237,7 +298,7 @@ export default function ShopSubscriptionAndUpdatesScreen() {
     const now = new Date();
     setSubmittingProof(true);
     try {
-      await submitPaymentOrderProof({
+      const submitted = await submitPaymentOrderProof({
         paymentOrderId: activeOrder.id,
         utrNumber: utrInput,
         submittedAmount: Number(amountInput),
@@ -245,13 +306,85 @@ export default function ShopSubscriptionAndUpdatesScreen() {
         paymentTime: now.toISOString().slice(11, 16),
         payerDetails,
       });
-      setActiveOrder(null);
+      const syncRes = await syncPendingPaymentOrders().catch(
+        (err): PaymentOrderSyncResult => ({
+          status: 'partial',
+          synced: 0,
+          mismatched: 0,
+          skipped: 1,
+          mismatchedOrders: [],
+          error: err instanceof Error ? err.message : 'Cloud sync failed.',
+        }),
+      );
       await loadData();
-      showToast('success', 'UTR submitted! Status stays Pending Verification until Super Admin verifies bank credit.');
+      const latestOrder = await getPaymentOrderById(submitted.id);
+
+      if (
+        latestOrder?.sync_validation_status === 'price_mismatch_confirmation_required' ||
+        syncRes.status === 'mismatch_confirmation_required'
+      ) {
+        setActiveOrder(latestOrder ?? submitted);
+        showToast(
+          'warning',
+          latestOrder?.price_change_note ||
+            syncRes.error ||
+            'Plan price changed on server. Confirm the updated price before re-submitting.',
+        );
+      } else if (latestOrder?.sync_status === 'synced') {
+        setActiveOrder(null);
+        showToast(
+          'success',
+          'UTR submitted & sent to KarobarX Super Admin! Status stays Pending Verification until verified.',
+        );
+      } else if (syncRes.status === 'offline' || syncRes.status === 'unconfigured') {
+        setActiveOrder(null);
+        showToast(
+          'warning',
+          syncRes.error ||
+            'UTR saved locally on device, but not sent to cloud yet (offline). Connect & tap Retry Cloud Sync.',
+        );
+      } else {
+        setActiveOrder(null);
+        showToast(
+          'error',
+          latestOrder?.price_change_note ||
+            syncRes.error ||
+            'UTR saved locally, but cloud upload failed. Tap Retry Cloud Sync.',
+        );
+      }
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Submission failed');
     } finally {
       setSubmittingProof(false);
+    }
+  };
+
+  const handleRetryCloudSync = async () => {
+    setSyncingCloud(true);
+    try {
+      await syncPendingShopRegistrations().catch(() => undefined);
+      const syncRes = await loadData();
+      const latestOrders = shop
+        ? (await getShopFullDetail(shop.id))?.orders ?? []
+        : [];
+      const stillUnsynced = latestOrders.filter(
+        (o) =>
+          o.payment_status !== 'verified' &&
+          o.payment_status !== 'rejected' &&
+          o.sync_status !== 'synced',
+      );
+      if (stillUnsynced.length === 0 && !syncRes?.error) {
+        showToast('success', 'All payment requests synced to KarobarX Cloud.');
+      } else {
+        showToast(
+          syncRes?.status === 'offline' || syncRes?.status === 'unconfigured' ? 'warning' : 'error',
+          syncRes?.error ||
+            stillUnsynced[0]?.price_change_note ||
+            'Some payment requests are still pending cloud upload.',
+        );
+      }
+    } finally {
+      setSyncingCloud(false);
     }
   };
 
@@ -510,16 +643,71 @@ export default function ShopSubscriptionAndUpdatesScreen() {
         {/* Recent Payment Orders */}
         {orders.length > 0 ? (
           <Card style={{ marginBottom: Spacing.md }}>
-            <Text style={[Typography.h3, { color: colors.textPrimary, marginBottom: 8 }]}>
-              Payment Orders & Status
-            </Text>
+            <View style={[styles.rowBetween, { marginBottom: 8 }]}>
+              <Text style={[Typography.h3, { color: colors.textPrimary }]}>
+                Payment Orders & Status
+              </Text>
+              {orders.some(
+                (o) =>
+                  o.payment_status !== 'verified' &&
+                  o.payment_status !== 'rejected' &&
+                  o.sync_status !== 'synced',
+              ) ? (
+                <Button
+                  title="Retry Cloud Sync"
+                  size="sm"
+                  variant="outline"
+                  icon={<RefreshCw size={13} color={colors.textPrimary} />}
+                  onPress={handleRetryCloudSync}
+                  loading={syncingCloud}
+                />
+              ) : null}
+            </View>
+            {cloudSyncNotice ? (
+              <View
+                style={{
+                  padding: 10,
+                  borderRadius: Radii.sm,
+                  backgroundColor: colors.warningSoft,
+                  borderWidth: 1,
+                  borderColor: colors.warning,
+                  marginBottom: 8,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                }}
+              >
+                <CloudOff size={15} color={colors.warning} />
+                <Text style={{ flex: 1, fontSize: 11, color: colors.textPrimary }}>
+                  {cloudSyncNotice}
+                </Text>
+              </View>
+            ) : null}
             {orders.map((ord) => (
               <View key={ord.id} style={[styles.listRow, { borderBottomColor: colors.border }]}>
                 <View style={{ flex: 1 }}>
-                  <Text style={{ fontSize: 12, fontWeight: '700', color: colors.textPrimary }}>
-                    {ord.order_id} • {ord.plan_name} ({formatMoney(ord.expected_amount, 'INR')})
-                  </Text>
-                  <Text style={{ fontSize: 11, color: colors.textMuted }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <Text style={{ fontSize: 12, fontWeight: '700', color: colors.textPrimary }}>
+                      {ord.order_id} • {ord.plan_name} ({formatMoney(ord.expected_amount, 'INR')})
+                    </Text>
+                    <Badge
+                      label={
+                        ord.sync_status === 'synced'
+                          ? 'SENT TO ADMIN'
+                          : ord.sync_status === 'failed'
+                            ? 'SYNC FAILED'
+                            : 'LOCAL PENDING'
+                      }
+                      tone={
+                        ord.sync_status === 'synced'
+                          ? 'success'
+                          : ord.sync_status === 'failed'
+                            ? 'danger'
+                            : 'warning'
+                      }
+                    />
+                  </View>
+                  <Text style={{ fontSize: 11, color: colors.textMuted, marginTop: 2 }}>
                     UTR: {ord.utr_number ?? 'Not submitted'} • Status: {ord.payment_status.toUpperCase()}
                     {ord.sync_validation_status === 'awaiting_server_validation'
                       ? ' • Awaiting Server Validation'
@@ -528,13 +716,13 @@ export default function ShopSubscriptionAndUpdatesScreen() {
                         : ''}
                   </Text>
                   {ord.price_change_note ? (
-                    <Text style={{ fontSize: 11, color: colors.danger }}>{ord.price_change_note}</Text>
+                    <Text style={{ fontSize: 11, color: colors.danger, marginTop: 2 }}>{ord.price_change_note}</Text>
                   ) : null}
-                  {ord.info_request_note ? (
-                    <Text style={{ fontSize: 11, color: colors.warning }}>Admin Note: {ord.info_request_note}</Text>
+                  {ord.payment_status === 'info_requested' && ord.info_request_note ? (
+                    <Text style={{ fontSize: 11, color: colors.warning, marginTop: 2 }}>Admin Note: {ord.info_request_note}</Text>
                   ) : null}
                   {ord.rejection_reason ? (
-                    <Text style={{ fontSize: 11, color: colors.danger }}>Reason: {ord.rejection_reason}</Text>
+                    <Text style={{ fontSize: 11, color: colors.danger, marginTop: 2 }}>Reason: {ord.rejection_reason}</Text>
                   ) : null}
                 </View>
                 {ord.payment_status === 'pending' || ord.payment_status === 'info_requested' ? (
@@ -546,7 +734,16 @@ export default function ShopSubscriptionAndUpdatesScreen() {
                       setActiveOrder(ord);
                       setAmountInput(String(ord.expected_amount));
                       setUtrInput(ord.utr_number ?? '');
+                      setPayerDetails(ord.payer_details ?? '');
                     }}
+                  />
+                ) : ord.sync_status !== 'synced' ? (
+                  <Button
+                    title="Retry Sync"
+                    size="sm"
+                    variant="outline"
+                    onPress={handleRetryCloudSync}
+                    loading={syncingCloud}
                   />
                 ) : (
                   <Clock size={16} color={colors.textMuted} />

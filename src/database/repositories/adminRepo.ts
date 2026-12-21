@@ -1274,6 +1274,7 @@ export interface PricingRefreshResult {
   online: boolean;
   plans: PricingPlanRecord[];
   serverVpa: string | null;
+  error?: string | null;
 }
 
 export interface PaymentOrderSyncResult {
@@ -1282,6 +1283,7 @@ export interface PaymentOrderSyncResult {
   mismatched: number;
   skipped: number;
   mismatchedOrders: PaymentOrderRecord[];
+  error?: string | null;
 }
 
 function mapRawPaymentOrder(
@@ -1337,7 +1339,13 @@ export async function refreshPricingPlansFromSupabase(): Promise<PricingRefreshR
     ]);
 
     if (planErr || !Array.isArray(remotePlans) || remotePlans.length === 0) {
-      return { refreshed: false, online: true, plans: cached, serverVpa: null };
+      return {
+        refreshed: false,
+        online: true,
+        plans: cached,
+        serverVpa: null,
+        error: planErr?.message || 'Unable to load active pricing plans from server.',
+      };
     }
 
     await withDbTransaction(async (txn) => {
@@ -1379,9 +1387,16 @@ export async function refreshPricingPlansFromSupabase(): Promise<PricingRefreshR
       online: true,
       plans: refreshedPlans,
       serverVpa,
+      error: null,
     };
-  } catch {
-    return { refreshed: false, online: true, plans: cached, serverVpa: null };
+  } catch (err) {
+    return {
+      refreshed: false,
+      online: true,
+      plans: cached,
+      serverVpa: null,
+      error: err instanceof Error ? err.message : 'Unable to reach server pricing plans.',
+    };
   }
 }
 
@@ -1612,6 +1627,7 @@ export interface ShopSyncResult {
   syncedShops: number;
   syncedRegistrations: number;
   blockedShopIds: Set<string>;
+  shopErrors?: Map<string, string>;
 }
 
 interface CloudPaymentOrderSnapshot {
@@ -1635,8 +1651,9 @@ interface CloudPaymentOrderSnapshot {
 
 export async function syncPendingShopRegistrations(): Promise<ShopSyncResult> {
   const blockedShopIds = new Set<string>();
+  const shopErrors = new Map<string, string>();
   if (!isSupabaseConfigured) {
-    return { syncedShops: 0, syncedRegistrations: 0, blockedShopIds };
+    return { syncedShops: 0, syncedRegistrations: 0, blockedShopIds, shopErrors };
   }
 
   let online = false;
@@ -1647,18 +1664,18 @@ export async function syncPendingShopRegistrations(): Promise<ShopSyncResult> {
     online = false;
   }
   if (!online) {
-    return { syncedShops: 0, syncedRegistrations: 0, blockedShopIds };
+    return { syncedShops: 0, syncedRegistrations: 0, blockedShopIds, shopErrors };
   }
 
   const supabase = getSupabase();
   if (!supabase) {
-    return { syncedShops: 0, syncedRegistrations: 0, blockedShopIds };
+    return { syncedShops: 0, syncedRegistrations: 0, blockedShopIds, shopErrors };
   }
 
   const { data: sessionData } = await supabase.auth.getSession();
   const userId = sessionData?.session?.user?.id;
   if (!userId) {
-    return { syncedShops: 0, syncedRegistrations: 0, blockedShopIds };
+    return { syncedShops: 0, syncedRegistrations: 0, blockedShopIds, shopErrors };
   }
 
   const db = await getDatabase();
@@ -1842,10 +1859,12 @@ export async function syncPendingShopRegistrations(): Promise<ShopSyncResult> {
       );
       syncedShops += 1;
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Shop sync failed';
       blockedShopIds.add(shop.id);
+      shopErrors.set(shop.id, msg);
       await db.runAsync(
         `UPDATE shops SET sync_status = 'failed', sync_error = ?, updated_at = ? WHERE id = ?`,
-        err instanceof Error ? err.message : 'Shop sync failed',
+        msg,
         ts,
         shop.id,
       );
@@ -1944,17 +1963,21 @@ export async function syncPendingShopRegistrations(): Promise<ShopSyncResult> {
       );
       syncedRegistrations += 1;
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Registration sync failed';
       blockedShopIds.add(reg.shop_id);
+      if (!shopErrors.has(reg.shop_id)) {
+        shopErrors.set(reg.shop_id, msg);
+      }
       await db.runAsync(
         `UPDATE shop_registrations SET sync_status = 'failed', sync_error = ?, updated_at = ? WHERE id = ?`,
-        err instanceof Error ? err.message : 'Registration sync failed',
+        msg,
         ts,
         reg.id,
       );
     }
   }
 
-  return { syncedShops, syncedRegistrations, blockedShopIds };
+  return { syncedShops, syncedRegistrations, blockedShopIds, shopErrors };
 }
 
 function doesCloudProofMatchLocal(cloud: CloudPaymentOrderSnapshot, local: PaymentOrderRecord): boolean {
@@ -2059,7 +2082,14 @@ export async function syncPendingPaymentOrders(): Promise<PaymentOrderSyncResult
 
 async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncResult> {
   if (!isSupabaseConfigured) {
-    return { status: 'unconfigured', synced: 0, mismatched: 0, skipped: 0, mismatchedOrders: [] };
+    return {
+      status: 'unconfigured',
+      synced: 0,
+      mismatched: 0,
+      skipped: 0,
+      mismatchedOrders: [],
+      error: 'Cloud sync is not configured.',
+    };
   }
 
   let online = false;
@@ -2070,17 +2100,38 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
     online = false;
   }
   if (!online) {
-    return { status: 'offline', synced: 0, mismatched: 0, skipped: 0, mismatchedOrders: [] };
+    return {
+      status: 'offline',
+      synced: 0,
+      mismatched: 0,
+      skipped: 0,
+      mismatchedOrders: [],
+      error: 'Device is offline. Payment request is saved locally and will sync when online.',
+    };
   }
 
   const supabase = getSupabase();
   if (!supabase) {
-    return { status: 'unconfigured', synced: 0, mismatched: 0, skipped: 0, mismatchedOrders: [] };
+    return {
+      status: 'unconfigured',
+      synced: 0,
+      mismatched: 0,
+      skipped: 0,
+      mismatchedOrders: [],
+      error: 'Supabase client is unavailable.',
+    };
   }
 
   const { data: sessionData } = await supabase.auth.getSession();
   if (!sessionData?.session) {
-    return { status: 'unconfigured', synced: 0, mismatched: 0, skipped: 0, mismatchedOrders: [] };
+    return {
+      status: 'unconfigured',
+      synced: 0,
+      mismatched: 0,
+      skipped: 0,
+      mismatchedOrders: [],
+      error: 'Cloud sign-in session not active. Sign in online to sync payment requests to Super Admin.',
+    };
   }
 
   // Prerequisite Step: sync pending shops & shop_registrations BEFORE any payment_orders
@@ -2096,7 +2147,7 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
   );
 
   if (pendingRows.length === 0) {
-    return { status: 'synced', synced: 0, mismatched: 0, skipped: 0, mismatchedOrders: [] };
+    return { status: 'synced', synced: 0, mismatched: 0, skipped: 0, mismatchedOrders: [], error: null };
   }
 
   const refresh = await refreshPricingPlansFromSupabase();
@@ -2107,6 +2158,7 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
       mismatched: 0,
       skipped: pendingRows.length,
       mismatchedOrders: [],
+      error: refresh.error || 'Unable to verify server pricing right now.',
     };
   }
 
@@ -2115,6 +2167,7 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
   let synced = 0;
   let mismatched = 0;
   let skipped = 0;
+  let lastError: string | null = null;
   const mismatchedOrders: PaymentOrderRecord[] = [];
   const ts = nowIso();
 
@@ -2123,13 +2176,14 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
     const serverPlan = planMap.get(order.plan_id);
 
     if (!serverPlan) {
+      lastError = 'Selected pricing plan is inactive or unavailable on server.';
       await db.runAsync(
         `UPDATE payment_orders
          SET sync_status = 'failed',
              price_change_note = ?,
              updated_at = ?
          WHERE id = ? AND updated_at = ?`,
-        'Selected pricing plan is inactive or unavailable on server.',
+        lastError,
         ts,
         order.id,
         order.updated_at,
@@ -2140,10 +2194,13 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
 
     // Verify shop prerequisite is present & active in cloud before attempting payment_orders insert
     if (shopSync.blockedShopIds.has(order.shop_id)) {
-      const nextNote =
-        order.sync_validation_status === 'awaiting_server_validation' || !order.price_change_note
+      const shopErrDetail = shopSync.shopErrors?.get(order.shop_id);
+      const nextNote = shopErrDetail
+        ? `Waiting for shop registration to sync before uploading payment order: ${shopErrDetail}`
+        : order.sync_validation_status === 'awaiting_server_validation' || !order.price_change_note
           ? 'Waiting for shop registration to sync before uploading payment order.'
           : order.price_change_note;
+      lastError = nextNote;
       await db.runAsync(
         `UPDATE payment_orders
          SET sync_status = 'pending',
@@ -2169,6 +2226,11 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
 
         if (shopCheckErr || !cloudShop?.id || cloudShop.account_status === 'suspended') {
           shopSync.blockedShopIds.add(order.shop_id);
+          lastError =
+            shopCheckErr?.message ||
+            (cloudShop?.account_status === 'suspended'
+              ? 'Shop account is suspended on cloud.'
+              : 'Cloud shop record missing or inactive; waiting for shop sync.');
           await db.runAsync(
             `UPDATE shops SET sync_status = 'pending', updated_at = ? WHERE id = ?`,
             ts,
@@ -2177,9 +2239,10 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
           await db.runAsync(
             `UPDATE payment_orders
              SET sync_status = 'pending',
-                 price_change_note = COALESCE(price_change_note, 'Cloud shop record missing or inactive; waiting for shop sync.'),
+                 price_change_note = COALESCE(price_change_note, ?),
                  updated_at = ?
              WHERE id = ? AND updated_at = ?`,
+            lastError,
             ts,
             order.id,
             order.updated_at,
@@ -2188,7 +2251,8 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
           continue;
         }
         verifiedCloudShopIds.add(order.shop_id);
-      } catch {
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : 'Unable to verify cloud shop prerequisite.';
         skipped += 1;
         continue;
       }
@@ -2257,7 +2321,10 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
     ) {
       const outcome = await reconcileOrderWithCloudSnapshot(db, order, existingCloud, ts);
       if (outcome === 'synced') synced += 1;
-      else skipped += 1;
+      else {
+        lastError = 'Order is already under Admin review on server; local edit was preserved.';
+        skipped += 1;
+      }
       continue;
     }
 
@@ -2282,7 +2349,7 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
       screenshot_uri: order.screenshot_uri,
       payment_status: order.payment_status,
       is_renewal: order.is_renewal,
-      info_request_note: order.info_request_note,
+      info_request_note: null,
       created_at: order.created_at,
       updated_at: order.updated_at,
     };
@@ -2291,6 +2358,7 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
     try {
       if (existingCloud) {
         // Cloud row is 'pending' or 'info_requested': safe UPDATE touching only allowed mutable proof fields
+        // Do NOT send info_request_note; guard_payment_order_mutation forbids non-admins from altering it.
         const updatePayload = {
           utr_number: order.utr_number,
           submitted_amount: order.submitted_amount,
@@ -2299,7 +2367,6 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
           payer_details: order.payer_details,
           screenshot_uri: order.screenshot_uri,
           payment_status: order.payment_status,
-          info_request_note: order.info_request_note,
           updated_at: order.updated_at,
         };
         const res = await supabase
@@ -2371,15 +2438,18 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
     }
 
     if (syncErr) {
+      const errMsg =
+        syncErr.code === '23505'
+          ? 'Duplicate UTR or order ID detected on server.'
+          : syncErr.message;
+      lastError = errMsg;
       await db.runAsync(
         `UPDATE payment_orders
          SET sync_status = 'failed',
              price_change_note = ?,
              updated_at = ?
          WHERE id = ? AND updated_at = ?`,
-        syncErr.code === '23505'
-          ? 'Duplicate UTR or order ID detected on server.'
-          : syncErr.message,
+        errMsg,
         ts,
         order.id,
         order.updated_at,
@@ -2418,6 +2488,7 @@ async function runSyncPendingPaymentOrdersInternal(): Promise<PaymentOrderSyncRe
     mismatched,
     skipped,
     mismatchedOrders,
+    error: lastError,
   };
 }
 
@@ -2485,7 +2556,7 @@ export async function submitPaymentOrderProof(params: {
     await txn.runAsync(
       `UPDATE payment_orders
        SET utr_number = ?, normalized_utr = ?, submitted_amount = ?, payment_date = ?, payment_time = ?,
-           payer_details = ?, screenshot_uri = ?, payment_status = 'under_review', info_request_note = NULL,
+           payer_details = ?, screenshot_uri = ?, payment_status = 'under_review',
            sync_status = 'pending', updated_at = ?
        WHERE id = ?`,
       params.utrNumber.trim(),
@@ -2509,11 +2580,19 @@ export async function submitPaymentOrderProof(params: {
       payer_details: params.payerDetails?.trim() || null,
       screenshot_uri: params.screenshotUri?.trim() || null,
       payment_status: 'under_review',
-      info_request_note: null,
       sync_status: 'pending',
       updated_at: ts,
     });
   });
+}
+
+export async function getPaymentOrderById(paymentOrderId: string): Promise<PaymentOrderRecord | null> {
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<Omit<PaymentOrderRecord, 'is_renewal'> & { is_renewal: number }>(
+    'SELECT * FROM payment_orders WHERE id = ?',
+    paymentOrderId,
+  );
+  return row ? mapRawPaymentOrder(row) : null;
 }
 
 export async function listPaymentOrdersPage(params: {

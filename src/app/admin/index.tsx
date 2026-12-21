@@ -1,4 +1,4 @@
-import { type Href, router } from 'expo-router';
+import { type Href, router, useFocusEffect } from 'expo-router';
 import {
   AlertCircle,
   BadgeIndianRupee,
@@ -125,6 +125,13 @@ export default function AdminDashboardScreen() {
       active = false;
     };
   }, [fetchDashboardSnapshot, session]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!session) return;
+      void loadData();
+    }, [loadData, session]),
+  );
 
   return (
     <AdminShell

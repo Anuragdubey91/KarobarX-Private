@@ -1,3 +1,4 @@
+import { useFocusEffect } from 'expo-router';
 import { ClipboardCheck, Plus, RefreshCw } from 'lucide-react-native';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
@@ -119,6 +120,13 @@ export default function AdminRegistrationsScreen() {
       active = false;
     };
   }, [fetchRegistrations]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!session) return;
+      void loadData();
+    }, [loadData, session]),
+  );
 
   const handleSubmitNew = async () => {
     if (!shopName.trim() || !ownerName.trim() || phone.trim().length < 8) {

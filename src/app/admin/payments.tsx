@@ -1,3 +1,4 @@
+import { useFocusEffect } from 'expo-router';
 import { AlertTriangle, BadgeIndianRupee, CheckCircle2, RefreshCw, ShieldAlert } from 'lucide-react-native';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
@@ -108,6 +109,13 @@ export default function AdminPaymentsScreen() {
       active = false;
     };
   }, [filter, page, search, session?.role]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (session?.role !== 'super_admin') return;
+      void loadOrders();
+    }, [loadOrders, session?.role]),
+  );
 
   const openOrderVerification = async (order: PaymentOrderRecord) => {
     setSelectedOrder(order);

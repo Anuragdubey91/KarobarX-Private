@@ -695,4 +695,111 @@ describe('Offline-to-Online Payment Order Sync & Pricing Mismatch Handling', () 
     expect(regIdx).toBeGreaterThan(shopIdx);
     expect(ordIdx).toBeGreaterThan(regIdx);
   });
+
+  it('re-submits info_requested payment proof without altering info_request_note in updatePayload (0013 trigger safe)', async () => {
+    const ctx = setupIsolatedDeps({ online: true });
+    const { shop } = await ctx.repo.submitShopRegistration({
+      ownerUserId: 'owner-1',
+      shopName: 'Info Resubmit Kirana',
+      ownerName: 'Mahesh',
+      phone: '9887766554',
+    });
+
+    const ord = await ctx.repo.createPaymentOrder({
+      shopId: shop.id,
+      planId: 'plan_1m',
+      merchantUpiId: '9149155095@ibl',
+    });
+    expect((await ctx.repo.syncPendingPaymentOrders()).status).toBe('synced');
+
+    // Simulate Super Admin marking the cloud order as info_requested with a note
+    await (await getDatabase()).runAsync(
+      `UPDATE payment_orders
+       SET payment_status = 'info_requested',
+           info_request_note = 'Please enter 12-digit UTR from GPay history',
+           sync_status = 'synced'
+       WHERE id = ?`,
+      ord.id,
+    );
+    ctx.setCloudOrder(ord.id, {
+      id: ord.id,
+      order_id: ord.order_id,
+      shop_id: shop.id,
+      payment_status: 'info_requested',
+      info_request_note: 'Please enter 12-digit UTR from GPay history',
+      submitted_amount: 99,
+      expected_amount: 99,
+    });
+
+    const resubmitted = await ctx.repo.submitPaymentOrderProof({
+      paymentOrderId: ord.id,
+      utrNumber: '635412890999',
+      submittedAmount: 99,
+      paymentDate: '2026-12-21',
+      paymentTime: '19:30',
+      payerDetails: 'Mahesh',
+    });
+    expect(resubmitted.payment_status).toBe('under_review');
+    // Must preserve info_request_note locally so guard_payment_order_mutation never sees a distinct change
+    expect(resubmitted.info_request_note).toBe('Please enter 12-digit UTR from GPay history');
+
+    ctx.clearCapturedUpserts();
+    const syncRes = await ctx.repo.syncPendingPaymentOrders();
+    expect(syncRes.status).toBe('synced');
+    expect(syncRes.synced).toBe(1);
+
+    const updates = ctx.getCapturedUpdates();
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({
+      utr_number: '635412890999',
+      submitted_amount: 99,
+      payment_status: 'under_review',
+    });
+    expect(updates[0]).not.toHaveProperty('info_request_note');
+  });
+
+  it('surfaces shop sync errors accurately and blocks fake cloud-success UI feedback when sync fails', async () => {
+    const ctx = setupIsolatedDeps({
+      online: true,
+      failShopSync: true,
+    });
+    const { shop } = await ctx.repo.submitShopRegistration({
+      ownerUserId: 'owner-1',
+      shopName: 'Broken Shop',
+      ownerName: 'Raju',
+      phone: '9776655443',
+    });
+    const ord = await ctx.repo.createPaymentOrder({
+      shopId: shop.id,
+      planId: 'plan_1m',
+      merchantUpiId: '9149155095@ibl',
+    });
+    await ctx.repo.submitPaymentOrderProof({
+      paymentOrderId: ord.id,
+      utrNumber: 'UTRFAIL123456',
+      submittedAmount: 99,
+      paymentDate: '2026-12-21',
+      paymentTime: '19:35',
+    });
+
+    const syncRes = await ctx.repo.syncPendingPaymentOrders();
+    expect(syncRes.status).toBe('partial');
+    expect(syncRes.synced).toBe(0);
+    expect(syncRes.error).toContain('Temporary shop sync failure');
+
+    const localAfter = await ctx.repo.getPaymentOrderById(ord.id);
+    expect(localAfter?.sync_status).not.toBe('synced');
+
+    // UI guards: subscription.tsx checks sync_status === 'synced' before showing cloud success,
+    // and admin/payments.tsx refreshes on focus via useFocusEffect
+    const subSrc = fs.readFileSync(path.resolve(__dirname, '../src/app/subscription.tsx'), 'utf8');
+    expect(subSrc).toContain("latestOrder?.sync_status === 'synced'");
+    expect(subSrc).toContain('handleRetryCloudSync');
+
+    const adminPaymentsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/app/admin/payments.tsx'),
+      'utf8',
+    );
+    expect(adminPaymentsSrc).toContain('useFocusEffect');
+  });
 });
