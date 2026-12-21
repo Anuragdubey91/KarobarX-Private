@@ -141,6 +141,7 @@ export interface ShopkeeperRouteAccessResult {
 const PUBLIC_OR_AUTH_PREFIXES = [
   '/onboarding',
   '/(auth)',
+  '/auth',
   '/login',
   '/signup',
   '/forgot-password',

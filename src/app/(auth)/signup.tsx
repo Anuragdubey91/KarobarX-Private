@@ -87,7 +87,7 @@ export default function SignupScreen() {
       const res = await signUpWithEmail(parsed.data);
       if (res.needsEmailVerification) {
         setVerifyMessage(
-          `Verification link sent to ${parsed.data.email}. Confirm your email and then sign in.`,
+          `Verification link sent to ${parsed.data.email}. Open the email on this device and tap the link to launch KarobarX, or sign in after confirming.`,
         );
         showToast('success', 'Verification email sent');
       } else {

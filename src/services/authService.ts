@@ -35,9 +35,14 @@ const ACTIVE_BUSINESS_KEY = 'karobarx_active_business_v1';
 const OWNER_UNLOCK_PIN_PREFIX = 'karobarx_owner_unlock_pin_v1';
 const AUTH_BROADCAST_CHANNEL = 'karobarx_web_auth_v1';
 const AUTH_SESSION_TIMEOUT_MS = 10_000;
+const APP_AUTH_SCHEME = 'karobarx';
 
 let authListenersBound = false;
+let linkingListenerBound = false;
 let restoreInFlight: Promise<void> | null = null;
+let lastAuthCallbackError: string | null = null;
+const processedCallbackTokens = new Set<string>();
+const inFlightCallbacks = new Map<string, Promise<AuthCallbackProcessResult>>();
 
 async function withAuthTimeout<T>(
   promise: PromiseLike<T>,
@@ -68,35 +73,255 @@ function broadcastWebAuthChange(): void {
   }
 }
 
-async function processWebTokenHashIfPresent(supabase: SupabaseClient): Promise<boolean> {
-  if (Platform.OS !== 'web' || typeof window === 'undefined') return false;
-  try {
-    const url = new URL(window.location.href);
-    const tokenHash = url.searchParams.get('token_hash');
-    const type = url.searchParams.get('type') as EmailOtpType | null;
-    if (tokenHash && type) {
-      await withAuthTimeout(
-        supabase.auth.verifyOtp({ token_hash: tokenHash, type }),
-        AUTH_SESSION_TIMEOUT_MS,
-        'Email verification timed out.',
-      );
-      url.searchParams.delete('token_hash');
-      url.searchParams.delete('type');
-      window.history?.replaceState?.({}, '', url.toString());
-      return true;
+export interface ParsedAuthCallbackUrl {
+  tokenHash: string | null;
+  type: EmailOtpType | null;
+  code: string | null;
+  accessToken: string | null;
+  refreshToken: string | null;
+  error: string | null;
+  errorDescription: string | null;
+  next: string | null;
+}
+
+export interface AuthCallbackProcessResult {
+  handled: boolean;
+  verified: boolean;
+  isRecovery?: boolean;
+  errorMessage?: string;
+}
+
+export function getLastAuthCallbackError(): string | null {
+  return lastAuthCallbackError;
+}
+
+export function clearLastAuthCallbackError(): void {
+  lastAuthCallbackError = null;
+}
+
+/**
+ * Resolves the platform-specific Supabase auth redirect URL:
+ * - Android/iOS native: strictly uses the app deep-link scheme `karobarx://` (never localhost/127.0.0.1).
+ * - Web: uses the current browser origin path.
+ */
+export function getAuthRedirectUrl(
+  flow: 'email_confirmation' | 'password_reset' = 'email_confirmation',
+): string {
+  const path = flow === 'password_reset' ? 'reset-password' : 'auth/callback';
+
+  if (Platform.OS === 'web') {
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      return `${window.location.origin.replace(/\/+$/, '')}/${path}`;
     }
-    return false;
-  } catch {
-    // Fall back cleanly to getSession / URL hash detection
-    return false;
+    return Linking.createURL(`/${path}`);
   }
+
+  // Native Android / iOS: force karobarx:// scheme and never allow localhost/http redirects
+  const candidate =
+    typeof Linking.createURL === 'function'
+      ? Linking.createURL(`/${path}`, { scheme: APP_AUTH_SCHEME })
+      : `${APP_AUTH_SCHEME}://${path}`;
+
+  const normalized = candidate.trim();
+  const isNativeCustomScheme = normalized.startsWith(`${APP_AUTH_SCHEME}://`);
+  const containsLocalhost = /(?:localhost|127\.0\.0\.1|10\.0\.2\.2|^https?:\/\/|^exps?:\/\/)/i.test(
+    normalized,
+  );
+
+  if (!isNativeCustomScheme || containsLocalhost) {
+    return `${APP_AUTH_SCHEME}://${path}`;
+  }
+
+  return normalized;
+}
+
+/**
+ * Parses Supabase confirmation, PKCE, magic-link, or recovery callback URLs across
+ * query parameters (`?token_hash=...`, `?code=...`) and hash fragments (`#access_token=...`).
+ */
+export function parseSupabaseAuthCallbackUrl(rawUrl: string): ParsedAuthCallbackUrl {
+  const empty: ParsedAuthCallbackUrl = {
+    tokenHash: null,
+    type: null,
+    code: null,
+    accessToken: null,
+    refreshToken: null,
+    error: null,
+    errorDescription: null,
+    next: null,
+  };
+  if (!rawUrl || typeof rawUrl !== 'string') return empty;
+
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return empty;
+
+  const qIdx = trimmed.indexOf('?');
+  const hIdx = trimmed.indexOf('#');
+
+  const queryPart =
+    qIdx >= 0
+      ? trimmed.slice(qIdx + 1, hIdx > qIdx ? hIdx : undefined)
+      : '';
+  const hashPart = hIdx >= 0 ? trimmed.slice(hIdx + 1) : '';
+
+  const queryParams = new URLSearchParams(queryPart);
+  const hashParams = new URLSearchParams(hashPart);
+
+  const pick = (key: string): string | null => {
+    const val = queryParams.get(key) ?? hashParams.get(key);
+    return val && val.trim() ? val.trim() : null;
+  };
+
+  return {
+    tokenHash: pick('token_hash'),
+    type: pick('type') as EmailOtpType | null,
+    code: pick('code'),
+    accessToken: pick('access_token'),
+    refreshToken: pick('refresh_token'),
+    error: pick('error'),
+    errorDescription: pick('error_description'),
+    next: pick('next'),
+  };
+}
+
+function buildCallbackDedupeKey(parsed: ParsedAuthCallbackUrl): string | null {
+  if (parsed.tokenHash) return `otp:${parsed.type ?? 'email'}:${parsed.tokenHash}`;
+  if (parsed.code) return `code:${parsed.code}`;
+  if (parsed.accessToken && parsed.refreshToken) return `tok:${parsed.accessToken.slice(0, 24)}`;
+  return null;
+}
+
+async function processAuthCallbackUrl(
+  rawUrl: string | null | undefined,
+  supabase: SupabaseClient,
+): Promise<AuthCallbackProcessResult> {
+  if (!rawUrl) return { handled: false, verified: false };
+
+  const parsed = parseSupabaseAuthCallbackUrl(rawUrl);
+  if (!parsed.tokenHash && !parsed.code && !(parsed.accessToken && parsed.refreshToken)) {
+    if (parsed.error || parsed.errorDescription) {
+      const msg = parsed.errorDescription || parsed.error || 'Email verification link expired or invalid.';
+      lastAuthCallbackError = msg;
+      return { handled: true, verified: false, errorMessage: msg };
+    }
+    return { handled: false, verified: false };
+  }
+
+  const dedupeKey = buildCallbackDedupeKey(parsed);
+  if (dedupeKey && processedCallbackTokens.has(dedupeKey)) {
+    return {
+      handled: true,
+      verified: true,
+      isRecovery: parsed.type === 'recovery' || parsed.next === 'reset-password',
+    };
+  }
+  if (dedupeKey && inFlightCallbacks.has(dedupeKey)) {
+    return inFlightCallbacks.get(dedupeKey)!;
+  }
+
+  const execute = (async (): Promise<AuthCallbackProcessResult> => {
+    try {
+      if (parsed.tokenHash && parsed.type) {
+        const { error } = await withAuthTimeout(
+          supabase.auth.verifyOtp({ token_hash: parsed.tokenHash, type: parsed.type }),
+          AUTH_SESSION_TIMEOUT_MS,
+          'Email verification timed out.',
+        );
+        if (error) {
+          lastAuthCallbackError = error.message;
+          return { handled: true, verified: false, errorMessage: error.message };
+        }
+      } else if (parsed.code) {
+        const { error } = await withAuthTimeout(
+          supabase.auth.exchangeCodeForSession(parsed.code),
+          AUTH_SESSION_TIMEOUT_MS,
+          'Email verification timed out.',
+        );
+        if (error) {
+          lastAuthCallbackError = error.message;
+          return { handled: true, verified: false, errorMessage: error.message };
+        }
+      } else if (parsed.accessToken && parsed.refreshToken) {
+        const { error } = await withAuthTimeout(
+          supabase.auth.setSession({
+            access_token: parsed.accessToken,
+            refresh_token: parsed.refreshToken,
+          }),
+          AUTH_SESSION_TIMEOUT_MS,
+          'Session restoration timed out.',
+        );
+        if (error) {
+          lastAuthCallbackError = error.message;
+          return { handled: true, verified: false, errorMessage: error.message };
+        }
+      }
+
+      lastAuthCallbackError = null;
+      if (dedupeKey) processedCallbackTokens.add(dedupeKey);
+
+      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+        try {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('token_hash');
+          url.searchParams.delete('type');
+          url.searchParams.delete('code');
+          url.searchParams.delete('error');
+          url.searchParams.delete('error_description');
+          url.hash = '';
+          window.history?.replaceState?.({}, '', url.toString());
+        } catch {
+          // Ignore URL cleanup error in restricted browser contexts
+        }
+      }
+
+      return {
+        handled: true,
+        verified: true,
+        isRecovery: parsed.type === 'recovery' || parsed.next === 'reset-password',
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to verify email confirmation link.';
+      lastAuthCallbackError = msg;
+      return { handled: true, verified: false, errorMessage: msg };
+    } finally {
+      if (dedupeKey) inFlightCallbacks.delete(dedupeKey);
+    }
+  })();
+
+  if (dedupeKey) {
+    inFlightCallbacks.set(dedupeKey, execute);
+  }
+  return execute;
+}
+
+async function processInitialAuthCallbackIfPresent(
+  supabase: SupabaseClient,
+): Promise<AuthCallbackProcessResult> {
+  if (Platform.OS === 'web') {
+    if (typeof window === 'undefined' || !window.location?.href) {
+      return { handled: false, verified: false };
+    }
+    return processAuthCallbackUrl(window.location.href, supabase);
+  }
+
+  try {
+    if (typeof Linking.getInitialURL === 'function') {
+      const initialUrl = await Linking.getInitialURL();
+      if (initialUrl) {
+        return await processAuthCallbackUrl(initialUrl, supabase);
+      }
+    }
+  } catch {
+    // Fall back safely to existing stored session
+  }
+  return { handled: false, verified: false };
 }
 
 function bindAuthStateListenersOnce(supabase: SupabaseClient | null): void {
   if (authListenersBound) return;
   authListenersBound = true;
 
-  if (supabase) {
+  if (supabase && typeof supabase.auth?.onAuthStateChange === 'function') {
     supabase.auth.onAuthStateChange((event, session) => {
       const store = useAuthStore.getState();
       if (event === 'SIGNED_OUT') {
@@ -178,6 +403,14 @@ function bindAuthStateListenersOnce(supabase: SupabaseClient | null): void {
       // Ignore unsupported BroadcastChannel
     }
   }
+
+  if (Platform.OS !== 'web' && !linkingListenerBound && typeof Linking.addEventListener === 'function') {
+    linkingListenerBound = true;
+    Linking.addEventListener('url', ({ url }) => {
+      if (!url) return;
+      void handleIncomingAuthCallbackUrl(url).catch(() => undefined);
+    });
+  }
 }
 
 export async function setActiveBusinessId(businessId: string): Promise<void> {
@@ -256,7 +489,8 @@ export async function restoreAuthSession(options?: {
 
       if (supabase) {
         try {
-          const processedUrlToken = await processWebTokenHashIfPresent(supabase);
+          const callbackResult = await processInitialAuthCallbackIfPresent(supabase);
+          const processedUrlToken = callbackResult.handled && callbackResult.verified;
           const { data, error } = await withAuthTimeout(
             supabase.auth.getSession(),
             AUTH_SESSION_TIMEOUT_MS,
@@ -337,6 +571,78 @@ export async function restoreAuthSession(options?: {
     restoreInFlight = null;
   });
   await restoreInFlight;
+}
+
+export async function handleIncomingAuthCallbackUrl(
+  rawUrl: string,
+): Promise<AuthCallbackProcessResult> {
+  const supabase = getSupabase();
+  if (!supabase) {
+    return {
+      handled: false,
+      verified: false,
+      errorMessage: 'Supabase is not configured.',
+    };
+  }
+
+  const res = await processAuthCallbackUrl(rawUrl, supabase);
+  if (!res.handled || !res.verified) {
+    return res;
+  }
+
+  const { data, error } = await withAuthTimeout(
+    supabase.auth.getSession(),
+    AUTH_SESSION_TIMEOUT_MS,
+    'Timed out restoring session after email verification.',
+  );
+  if (error || !data.session?.user) {
+    return {
+      handled: true,
+      verified: false,
+      errorMessage: error?.message || 'Verification completed, please sign in with your email and password.',
+    };
+  }
+
+  const u = data.session.user;
+  const summary: AuthUserSummary = {
+    id: u.id,
+    email: u.email ?? '',
+    fullName: String(u.user_metadata?.full_name ?? ''),
+    phone: u.phone ?? null,
+    emailConfirmed: Boolean(u.email_confirmed_at),
+  };
+
+  const store = useAuthStore.getState();
+  const adminSession = await syncCloudPlatformRoleForSession();
+  await cacheUserLocally(summary);
+  if (isDatabaseInitialized()) {
+    if (adminSession?.role === 'super_admin' || adminSession?.role === 'salesman') {
+      store.setBusinessContext(null, null);
+      store.setShopEntitlement(null, null, null, false);
+    } else {
+      await loadBusinessForUser(summary.id);
+      const entRes = await refreshActiveShopEntitlement({
+        pullCloud: true,
+        userId: summary.id,
+        business: useAuthStore.getState().business,
+      });
+      if (entRes?.hasLockedShop) {
+        await supabase.auth.signOut().catch(() => undefined);
+        await clearCachedUser();
+        store.clearSession();
+        return {
+          handled: true,
+          verified: false,
+          errorMessage: 'Your shop login is locked by KarobarX administrator. Contact support.',
+        };
+      }
+    }
+  }
+  store.setUser(summary, false);
+  store.setInitialized(true);
+  broadcastWebAuthChange();
+
+  return res;
 }
 
 export async function refreshActiveShopEntitlement(options?: {
@@ -462,7 +768,7 @@ export async function signUpWithEmail(params: {
     );
   }
 
-  const redirectTo = Linking.createURL('/(auth)/login');
+  const redirectTo = getAuthRedirectUrl('email_confirmation');
   const { data, error } = await supabase.auth.signUp({
     email: params.email.trim(),
     password: params.password,
@@ -615,7 +921,7 @@ export async function sendPasswordResetEmail(email: string): Promise<void> {
   if (!supabase) {
     throw new Error('Supabase is not configured. Configure .env to enable password reset.');
   }
-  const redirectTo = Linking.createURL('/(auth)/reset-password');
+  const redirectTo = getAuthRedirectUrl('password_reset');
   const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), { redirectTo });
   if (error) throw new Error(error.message);
 }
