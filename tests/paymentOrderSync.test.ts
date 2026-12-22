@@ -802,4 +802,252 @@ describe('Offline-to-Online Payment Order Sync & Pricing Mismatch Handling', () 
     );
     expect(adminPaymentsSrc).toContain('useFocusEffect');
   });
+
+  it('verifies Migration 0015 restores authenticated grants on businesses & business tables while preserving staff_members.pin_hash and no client DELETE', () => {
+    const m15Sql = fs.readFileSync(
+      path.resolve(__dirname, '../supabase/migrations/0015_grant_core_business_tables_to_authenticated.sql'),
+      'utf8',
+    );
+
+    expect(m15Sql).toContain('revoke all on public.businesses from public, anon;');
+    expect(m15Sql).toContain('grant select, insert, update on public.businesses to authenticated;');
+    expect(m15Sql).not.toContain('grant select, insert, update, delete on public.businesses');
+    expect(m15Sql).toContain('grant select, insert, update on public.profiles to authenticated;');
+    expect(m15Sql).toContain('revoke select on public.staff_members from public, anon, authenticated;');
+    expect(m15Sql).toMatch(/grant select \(\s*id, business_id, name, phone, email, role, permissions_json, is_active, created_at, updated_at, deleted_at\s*\) on public\.staff_members to authenticated;/);
+    expect(m15Sql).toContain('grant insert, update, delete on public.staff_members to authenticated;');
+    expect(m15Sql).toContain("'business_settings'");
+    expect(m15Sql).toContain("'sales'");
+  });
+
+  it('syncs new business + shop registration + payment order, self-heals missing profile on 23503, and isolates cross-owner local businesses', async () => {
+    const db = createInMemoryTestDb();
+    const ops: string[] = [];
+    const cloudProfiles = new Set<string>();
+    const cloudBusinesses = new Map<string, Record<string, unknown>>();
+    const cloudShops = new Map<string, Record<string, unknown>>();
+    const cloudRegs = new Map<string, Record<string, unknown>>();
+    const cloudOrders = new Map<string, Record<string, unknown>>();
+    let currentUserId = 'owner-new-1';
+
+    let repo!: typeof import('@/database/repositories/adminRepo');
+    let bizRepo!: typeof import('@/database/repositories/businessRepo');
+
+    const mockSupabase = {
+      auth: {
+        getSession: async () => ({
+          data: {
+            session: {
+              user: {
+                id: currentUserId,
+                email: 'shop@example.com',
+                phone: '9876501234',
+                user_metadata: { full_name: 'Shop Owner' },
+              },
+            },
+          },
+        }),
+      },
+      from: (table: string) => {
+        if (table === 'profiles') {
+          return {
+            upsert: async (payload: Record<string, unknown>) => {
+              ops.push(`profiles.upsert:${String(payload.id)}`);
+              cloudProfiles.add(String(payload.id));
+              return { error: null };
+            },
+          };
+        }
+        if (table === 'businesses') {
+          return {
+            select: () => ({
+              eq: (_col: string, id: string) => ({
+                maybeSingle: async () => {
+                  ops.push(`businesses.select:${id}`);
+                  return { data: cloudBusinesses.get(id) ?? null, error: null };
+                },
+              }),
+            }),
+            upsert: async (payload: Record<string, unknown>) => {
+              ops.push(`businesses.upsert:${String(payload.id)}`);
+              if (!cloudProfiles.has(String(payload.owner_id))) {
+                return {
+                  error: {
+                    code: '23503',
+                    message: 'insert or update on table "businesses" violates foreign key constraint "businesses_owner_id_fkey"',
+                  },
+                };
+              }
+              cloudBusinesses.set(String(payload.id), payload);
+              return { error: null };
+            },
+          };
+        }
+        if (table === 'pricing_plans') {
+          return {
+            select: () => ({
+              eq: () => ({
+                order: async () => ({
+                  data: [
+                    { id: 'plan_1m', code: '1m', name: '1 Month', duration_days: 30, price_inr: 99, is_active: true, sort_order: 1 },
+                  ],
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'platform_payment_settings') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () => ({
+                  maybeSingle: async () => ({
+                    data: { merchant_upi_id: '9149155095@ibl', is_active: true },
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'shops') {
+          return {
+            select: () => ({
+              eq: (_col: string, id: string) => ({
+                maybeSingle: async () => ({ data: cloudShops.get(id) ?? null, error: null }),
+              }),
+            }),
+            insert: async (payload: Record<string, unknown>) => {
+              ops.push(`shops.insert:${String(payload.id)}`);
+              cloudShops.set(String(payload.id), payload);
+              return { error: null };
+            },
+          };
+        }
+        if (table === 'shop_registrations') {
+          return {
+            select: () => ({
+              eq: (_col: string, id: string) => ({
+                maybeSingle: async () => ({ data: cloudRegs.get(id) ?? null, error: null }),
+              }),
+            }),
+            insert: async (payload: Record<string, unknown>) => {
+              ops.push(`shop_registrations.insert:${String(payload.id)}`);
+              cloudRegs.set(String(payload.id), payload);
+              return { error: null };
+            },
+          };
+        }
+        if (table === 'payment_orders') {
+          return {
+            select: () => ({
+              eq: (_col: string, id: string) => ({
+                maybeSingle: async () => ({ data: cloudOrders.get(id) ?? null, error: null }),
+              }),
+            }),
+            insert: async (payload: Record<string, unknown>) => {
+              ops.push(`payment_orders.insert:${String(payload.id)}`);
+              cloudOrders.set(String(payload.id), payload);
+              return { error: null };
+            },
+          };
+        }
+        return {};
+      },
+    };
+
+    jest.isolateModules(() => {
+      const isolatedSqlite = require('@/database/sqlite');
+      isolatedSqlite.__setTestDatabase(db);
+      jest.doMock('expo-network', () => ({
+        NetworkStateType: { WIFI: 'WIFI', NONE: 'NONE' },
+        getNetworkStateAsync: jest.fn(async () => ({
+          isConnected: true,
+          isInternetReachable: true,
+          type: 'WIFI',
+        })),
+      }));
+      jest.doMock('@/services/supabase', () => ({
+        isSupabaseConfigured: true,
+        getSupabase: () => mockSupabase,
+      }));
+      repo = require('@/database/repositories/adminRepo');
+      bizRepo = require('@/database/repositories/businessRepo');
+    });
+
+    // 1. New business + shop + payment order where profile had not been created yet (23503 self-heal)
+    const { business } = await bizRepo.saveBusinessAndSettings({
+      owner_id: currentUserId,
+      name: 'Shanti Kirana',
+      owner_name: 'Shop Owner',
+      category: 'Grocery / Kirana',
+      phone: '9876501234',
+      currency: 'INR',
+      financial_year: '2026-2027',
+      invoice_prefix: 'SK',
+      gst_enabled: true,
+      default_gst_rate: 5,
+      allow_negative_stock: false,
+    });
+    const { shop } = await repo.submitShopRegistration({
+      businessId: business.id,
+      ownerUserId: currentUserId,
+      shopName: business.name,
+      ownerName: business.owner_name,
+      phone: business.phone,
+    });
+    const ord = await repo.createPaymentOrder({
+      shopId: shop.id,
+      planId: 'plan_1m',
+      merchantUpiId: '9149155095@ibl',
+    });
+    await repo.submitPaymentOrderProof({
+      paymentOrderId: ord.id,
+      utrNumber: 'UTR635412890123',
+      submittedAmount: 99,
+      paymentDate: '2026-12-22',
+      paymentTime: '22:00',
+    });
+
+    const res1 = await repo.syncPendingPaymentOrders();
+    expect(res1.status).toBe('synced');
+    expect(res1.synced).toBe(1);
+    expect(ops).toContain(`profiles.upsert:${currentUserId}`);
+    expect(cloudBusinesses.has(business.id)).toBe(true);
+    expect(cloudShops.has(shop.id)).toBe(true);
+    expect(cloudOrders.has(ord.id)).toBe(true);
+
+    // 2. Existing shop login on a different account must NOT sync another owner's local business
+    currentUserId = 'other-recreated-owner';
+    const otherRes = await bizRepo.saveBusinessAndSettings({
+      owner_id: 'deleted-owner-old',
+      name: 'Old Account Shop',
+      owner_name: 'Old Owner',
+      category: 'Retail',
+      phone: '9811122233',
+      currency: 'INR',
+      financial_year: '2026-2027',
+      invoice_prefix: 'OL',
+      gst_enabled: true,
+      default_gst_rate: 18,
+      allow_negative_stock: false,
+    });
+    const { shop: oldShop } = await repo.submitShopRegistration({
+      businessId: otherRes.business.id,
+      ownerUserId: 'deleted-owner-old',
+      shopName: otherRes.business.name,
+      ownerName: otherRes.business.owner_name,
+      phone: otherRes.business.phone,
+    });
+    const blockedOrd = await repo.createPaymentOrder({
+      shopId: oldShop.id,
+      planId: 'plan_1m',
+      merchantUpiId: '9149155095@ibl',
+    });
+    const res2 = await repo.syncPendingPaymentOrders();
+    expect(res2.status).toBe('partial');
+    expect(res2.error).toContain('belongs to a different account');
+    expect(cloudOrders.has(blockedOrd.id)).toBe(false);
+  });
 });

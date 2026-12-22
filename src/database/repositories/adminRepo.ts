@@ -1727,10 +1727,40 @@ export async function syncPendingShopRegistrations(): Promise<ShopSyncResult> {
           if (!bizPayload.owner_id && effectiveOwnerId) {
             bizPayload.owner_id = effectiveOwnerId;
           }
+          if (bizPayload.owner_id && bizPayload.owner_id !== userId) {
+            throw new Error(
+              'Local business belongs to a different account. Sign in with the business owner account or create a new business.',
+            );
+          }
 
-          const { error: bizUpsertErr } = await supabase
+          let { error: bizUpsertErr } = await supabase
             .from('businesses')
             .upsert(bizPayload, { onConflict: 'id' });
+
+          // Self-heal missing public.profiles row if an auth account existed without its profile record (FK 23503)
+          if (bizUpsertErr?.code === '23503' && sessionData.session?.user) {
+            const authUser = sessionData.session.user;
+            const { error: profileErr } = await supabase
+              .from('profiles')
+              .upsert(
+                {
+                  id: userId,
+                  full_name: String(
+                    authUser.user_metadata?.full_name ?? bizPayload.owner_name ?? '',
+                  ),
+                  email: authUser.email ?? (bizPayload.email as string | null) ?? null,
+                  phone: authUser.phone ?? (bizPayload.phone as string | null) ?? null,
+                },
+                { onConflict: 'id', ignoreDuplicates: true },
+              );
+            if (!profileErr) {
+              const retryBiz = await supabase
+                .from('businesses')
+                .upsert(bizPayload, { onConflict: 'id' });
+              bizUpsertErr = retryBiz.error;
+            }
+          }
+
           if (bizUpsertErr) {
             throw new Error(`Business sync prerequisite failed: ${bizUpsertErr.message}`);
           }

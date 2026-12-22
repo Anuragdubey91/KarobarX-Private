@@ -84,12 +84,16 @@ export default function ShopSubscriptionAndUpdatesScreen() {
   const [cloudSyncNotice, setCloudSyncNotice] = useState<string | null>(null);
 
   const resolveShopAndLicense = useCallback(async () => {
+    const matchesOwner = (s: { shop: ShopRecord }) =>
+      !user || !s.shop.owner_user_id || s.shop.owner_user_id === user.id;
+
     let allShops = await listShopsWithLicenseStatus();
     let matched = allShops.find(
       (s) =>
-        (business && s.shop.business_id === business.id) ||
-        (business && s.shop.phone === business.phone) ||
-        (user && s.shop.owner_user_id === user.id),
+        matchesOwner(s) &&
+        ((business && s.shop.business_id === business.id) ||
+          (user && s.shop.owner_user_id === user.id) ||
+          (business && s.shop.phone === business.phone)),
     );
     if (!matched && user?.id) {
       await pullShopkeeperCloudEntitlementForAccount({
@@ -99,9 +103,10 @@ export default function ShopSubscriptionAndUpdatesScreen() {
       allShops = await listShopsWithLicenseStatus();
       matched = allShops.find(
         (s) =>
-          (business && s.shop.business_id === business.id) ||
-          (business && s.shop.phone === business.phone) ||
-          s.shop.owner_user_id === user.id,
+          matchesOwner(s) &&
+          ((business && s.shop.business_id === business.id) ||
+            s.shop.owner_user_id === user.id ||
+            (business && s.shop.phone === business.phone)),
       );
     }
     if (matched) {
